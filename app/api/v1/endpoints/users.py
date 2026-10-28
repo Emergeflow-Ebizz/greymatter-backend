@@ -1,11 +1,21 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, File, UploadFile
 from sqlalchemy import select
 
 from app.core.deps import CurrentDoctor, DbSession
 from app.models.doctor import DoctorSession
 from app.schemas.doctor import DoctorProfile, DoctorProfileUpdate, SecuritySettingsUpdate, SessionOut
+from app.services.image_uploads import delete_stored_image, store_uploaded_image
 
 router = APIRouter(prefix="/users/me", tags=["profile"])
+
+_MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+async def _store_doctor_image(doctor_id: int, key_prefix: str, file: UploadFile) -> str:
+    """Uploads the file and returns the storage KEY (not a URL - see app/schemas/doctor.py
+    for how a key becomes a displayable, presigned URL at read time)."""
+    stored = await store_uploaded_image(file, f"{key_prefix}/{doctor_id}", _MAX_IMAGE_UPLOAD_BYTES, "5MB")
+    return stored.key
 
 
 @router.get("", response_model=DoctorProfile)
@@ -19,6 +29,26 @@ async def update_profile(body: DoctorProfileUpdate, doctor: CurrentDoctor, db: D
         setattr(doctor, field, value)
     await db.commit()
     await db.refresh(doctor)
+    return DoctorProfile.model_validate(doctor)
+
+
+@router.post("/photo", response_model=DoctorProfile)
+async def upload_photo(doctor: CurrentDoctor, db: DbSession, file: UploadFile = File(...)) -> DoctorProfile:
+    old_key = doctor.photo_url
+    doctor.photo_url = await _store_doctor_image(doctor.id, "doctor-photos", file)
+    await db.commit()
+    await db.refresh(doctor)
+    await delete_stored_image(old_key)
+    return DoctorProfile.model_validate(doctor)
+
+
+@router.post("/logo", response_model=DoctorProfile)
+async def upload_logo(doctor: CurrentDoctor, db: DbSession, file: UploadFile = File(...)) -> DoctorProfile:
+    old_key = doctor.logo_url
+    doctor.logo_url = await _store_doctor_image(doctor.id, "clinic-logos", file)
+    await db.commit()
+    await db.refresh(doctor)
+    await delete_stored_image(old_key)
     return DoctorProfile.model_validate(doctor)
 
 

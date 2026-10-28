@@ -1,0 +1,473 @@
+"""The Content Studio: the web app's full editor for a project's carousel and caption.
+
+It is web-only by design - the mobile app keeps its lighter review/edit flow under
+/projects. Every route here except /access runs `require_web_client`, so a mobile caller
+gets a 403 whose `detail` tells the doctor to sign in on the web (see
+app/core/deps.py and the WebOnlyFeatureError handler in app/main.py).
+
+The project's own language lives in its carousel and caption assets; other languages are
+ProjectLanguageVariant rows. The design is shared by every language. Saving reopens review
+on approved content, exactly like a manual asset edit, so nothing changed ships unreviewed.
+"""
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from sqlalchemy import select
+
+from app.api.v1.endpoints.projects import (
+    BACKGROUND_REGENERATION_CREDITS,
+    _caption_footer,
+    _get_owned_project,
+    _load_reference_images,
+    _project_background,
+    _with_footer,
+)
+from app.core.config import settings
+from app.core.deps import CurrentDoctor, CurrentPlatform, DbSession, require_web_client, web_only_message
+from app.models.doctor import Doctor
+from app.models.enums import AssetKey, ContentType, Language, PlanTier, ProjectStatus, SpendAction
+from app.models.project import ContentAsset, ContentProject, ProjectLanguageVariant, ProjectStudioImage
+from app.models.settings import DoctorSettings
+from app.models.template import Template
+from app.schemas.doctor import DoctorProfile
+from app.schemas.project import ProjectOut
+from app.schemas.settings import DoctorSettingsOut
+from app.schemas.studio import (
+    MAX_STUDIO_IMAGES,
+    BackgroundRegenerateRequest,
+    LanguageRequest,
+    SlideBackgroundImage,
+    StudioBackgroundsOut,
+    StudioAccessOut,
+    StudioContent,
+    StudioDesign,
+    StudioImageOut,
+    StudioSaveRequest,
+    PictureRegenerateRequest,
+    StudioPictureOut,
+    StudioTemplateOut,
+    StudioVariantOut,
+    StudioWorkspaceOut,
+    TemplateImage,
+)
+from app.services.carousel_generation import (
+    carousel_content,
+    prune_generated_backgrounds,
+    render_carousel_backgrounds,
+    store_backgrounds,
+    store_picture,
+)
+from app.services.carousel_templates import get_template
+from app.services.image_uploads import delete_stored_image, store_uploaded_image
+from app.services.providers.image_generation.registry import get_image_generation_provider
+from app.services.localization import generation_language, localize_asset, translate_variant
+from app.services.providers.content_generation.registry import get_content_generation_provider
+from app.services.brand_colours import doctor_colours, in_brand_colours
+from app.services.studio_design import default_design
+from app.services.usage_service import require_tier, spend
+
+router = APIRouter(prefix="/studio", tags=["content-studio"])
+
+_TIER_RANK = {PlanTier.FREE: 0, PlanTier.PRO: 1, PlanTier.PREMIUM: 2}
+TRANSLATION_CREDITS = 4
+CAPTION_REGENERATION_CREDITS = 4
+# One new picture for one template slide: a small text call plus one image.
+PICTURE_REGENERATION_CREDITS = 1
+MAX_STUDIO_IMAGE_BYTES = 5 * 1024 * 1024
+
+
+@router.get("/access", response_model=StudioAccessOut)
+async def studio_access(doctor: CurrentDoctor, platform: CurrentPlatform) -> StudioAccessOut:
+    """Safe to call from any client: tells it whether to open the studio or show the
+    message instead (what the mobile app should call when the studio entry is tapped)."""
+    available = platform == "web"
+    return StudioAccessOut(
+        available=available,
+        platform=platform,
+        message=None if available else web_only_message("The Content Studio"),
+        web_url=settings.web_app_url,
+    )
+
+
+def _asset(project: ContentProject, key: AssetKey) -> ContentAsset | None:
+    return next((a for a in project.assets if a.key == key), None)
+
+
+def _base_content(project: ContentProject) -> StudioContent | None:
+    carousel, caption = _asset(project, AssetKey.CAROUSEL), _asset(project, AssetKey.CAPTION)
+    if not (carousel and caption and carousel.content and caption.content):
+        return None
+    return StudioContent(
+        slides=carousel.content.get("slides", []),
+        caption=caption.content.get("caption", ""),
+        hashtags=caption.content.get("hashtags", []),
+    )
+
+
+def _template_category(project: ContentProject) -> ContentType:
+    """The studio designs the carousel, so an "All" project uses carousel templates."""
+    return ContentType.CAROUSEL if project.content_type == ContentType.ALL else project.content_type
+
+
+def _variant(project: ContentProject, language: Language) -> ProjectLanguageVariant | None:
+    return next((v for v in project.language_variants if v.language == language), None)
+
+
+def _plan_allows(doctor: Doctor, tier: PlanTier) -> bool:
+    return _TIER_RANK[doctor.plan_tier] >= _TIER_RANK[tier]
+
+
+async def _load(db: DbSession, doctor: Doctor, project_id: int) -> tuple[ContentProject, DoctorSettings]:
+    project = await _get_owned_project(db, doctor.id, project_id)
+    prefs = (await db.execute(select(DoctorSettings).where(DoctorSettings.doctor_id == doctor.id))).scalar_one()
+    return project, prefs
+
+
+async def _workspace(db: DbSession, doctor: Doctor, project_id: int) -> StudioWorkspaceOut:
+    project, prefs = await _load(db, doctor, project_id)
+    content: dict[Language, StudioContent] = {}
+    base = _base_content(project)
+    if base is not None:
+        content[project.language] = base
+    for variant in project.language_variants:
+        content[variant.language] = StudioContent(
+            slides=variant.slides, caption=variant.caption.get("caption", ""), hashtags=variant.caption.get("hashtags", [])
+        )
+
+    layout = project.template_layout
+    query = select(Template).where(Template.category == _template_category(project)).order_by(Template.id)
+    # A designed template's slides are its layout: it is the only one offered. A plain
+    # carousel is offered the plain entries (a designed one needs its own content).
+    query = query.where(Template.id == project.template_id) if layout else query.where(
+        Template.active.is_(True), Template.layout.is_(None)
+    )
+    templates = (await db.execute(query)).scalars().all()
+    return StudioWorkspaceOut(
+        project=ProjectOut.model_validate(project),
+        doctor=DoctorProfile.model_validate(doctor),
+        settings=DoctorSettingsOut.model_validate(prefs),
+        design=StudioDesign.model_validate(project.design) if project.design else default_design(project, prefs),
+        content=content,
+        variants=[
+            StudioVariantOut(
+                language=language,
+                is_base=language == project.language,
+                exists=language in content,
+                locked=language != Language.ENGLISH and not _plan_allows(doctor, PlanTier.PRO),
+            )
+            for language in Language
+        ],
+        templates=[
+            StudioTemplateOut(
+                id=t.id, name=t.name, description=t.description, required_tier=t.required_tier,
+                unlocked=_plan_allows(doctor, t.required_tier), layout=t.layout,
+            )
+            for t in templates
+        ],
+        template_layout=layout,
+        background_images=[StudioImageOut.model_validate(i) for i in project.studio_images],
+    )
+
+
+def _require_assets(project: ContentProject) -> StudioContent:
+    base = _base_content(project)
+    if base is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approve the strategy on the project page to generate the carousel first.",
+        )
+    return base
+
+
+def _reopen_review(project: ContentProject) -> None:
+    if project.status in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
+        project.status = ProjectStatus.IN_REVIEW
+        project.reviewed = False
+
+
+@router.get("/projects/{project_id}", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)])
+async def studio_workspace(project_id: int, doctor: CurrentDoctor, db: DbSession) -> StudioWorkspaceOut:
+    return await _workspace(db, doctor, project_id)
+
+
+@router.put("/projects/{project_id}", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)])
+async def save_studio(project_id: int, body: StudioSaveRequest, doctor: CurrentDoctor, db: DbSession) -> StudioWorkspaceOut:
+    """"Save to project": one language's slides and caption, plus the shared design and the
+    template, all in one transaction. The mobile app sees the result on its next load."""
+    project, _ = await _load(db, doctor, project_id)
+    _require_assets(project)
+
+    if body.template_id is not None and body.template_id != project.template_id:
+        template = await db.get(Template, body.template_id)
+        if template is None or template.category != _template_category(project):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found for this project")
+        if template.layout or project.template_layout:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="A designed template is chosen when the project is created: its slides are made in that layout.",
+            )
+        require_tier(doctor, template.required_tier, template.name)
+        project.template_id = template.id
+
+    known_images = {i.id for i in project.studio_images}
+    for number, slide in enumerate(body.slides, start=1):
+        if slide.background_image and slide.background_image.image_id not in known_images:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"Slide {number}'s background image isn't on this project."
+            )
+        if slide.template and slide.template.image and slide.template.image.image_id not in known_images:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Slide {number}'s picture isn't on this project.")
+    if project.template_layout and len(body.slides) != len(get_template(project.template_layout).slides):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"A {get_template(project.template_layout).name} carousel keeps its {len(get_template(project.template_layout).slides)} slides.",
+        )
+
+    slides = [s.model_dump(exclude_none=True) for s in body.slides]
+    caption = {"caption": body.caption, "hashtags": body.hashtags}
+    if body.language == project.language:
+        # New dicts, not in-place edits, so the JSON columns register the change.
+        carousel = _asset(project, AssetKey.CAROUSEL)
+        carousel.content = carousel_content(carousel.content, slides)
+        _asset(project, AssetKey.CAPTION).content = caption
+    else:
+        variant = _variant(project, body.language)
+        if variant is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"Create the {body.language.value} version first."
+            )
+        variant.slides, variant.caption = slides, caption
+
+    project.design = body.design.model_dump()
+    _reopen_review(project)
+    await db.commit()
+    return await _workspace(db, doctor, project_id)
+
+
+@router.post("/projects/{project_id}/variants", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)])
+async def create_language_variant(
+    project_id: int, body: LanguageRequest, doctor: CurrentDoctor, db: DbSession
+) -> StudioWorkspaceOut:
+    """Translates the project's own-language carousel and caption into another language
+    (PRO, credits). Calling it again re-translates from the current original, replacing
+    any edits made to that language."""
+    project, _ = await _load(db, doctor, project_id)
+    if body.language == project.language:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That's already the project's language.")
+    require_tier(doctor, PlanTier.PRO, "Multilingual output")
+    base = _require_assets(project)
+    await spend(db, doctor, SpendAction.TRANSLATION, credits=TRANSLATION_CREDITS, reference=f"project:{project.id}:{body.language.value}")
+
+    translated = await translate_variant(
+        get_content_generation_provider(),
+        [
+            {"heading": s.heading, "body": s.body, **({"template": s.template.model_dump()} if s.template else {})}
+            for s in base.slides
+        ],
+        base.caption, base.hashtags, project.language.value, body.language.value,
+    )
+    # Images and text positions carry over; only the words change.
+    slides = [
+        {
+            **original.model_dump(exclude_none=True), "heading": new["heading"], "body": new["body"],
+            **({"template": new["template"]} if new.get("template") else {}),
+        }
+        for original, new in zip(base.slides, translated["slides"], strict=True)
+    ]
+    caption = {"caption": translated["caption"], "hashtags": translated["hashtags"]}
+
+    variant = _variant(project, body.language)
+    if variant is None:
+        project.language_variants.append(ProjectLanguageVariant(language=body.language, slides=slides, caption=caption))
+    else:
+        variant.slides, variant.caption = slides, caption
+    await db.commit()
+    return await _workspace(db, doctor, project_id)
+
+
+@router.post(
+    "/projects/{project_id}/caption/regenerate", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)]
+)
+async def regenerate_studio_caption(
+    project_id: int, body: LanguageRequest, doctor: CurrentDoctor, db: DbSession
+) -> StudioWorkspaceOut:
+    """A fresh AI caption for one language (credits, like Regenerate on the project page),
+    with the doctor's disclaimer/citation footer. Hashtags are regenerated too."""
+    project, _ = await _load(db, doctor, project_id)
+    _require_assets(project)
+    variant = None
+    if body.language != project.language:
+        variant = _variant(project, body.language)
+        if variant is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail=f"Create the {body.language.value} version first."
+            )
+    await spend(
+        db, doctor, SpendAction.ASSET_REGENERATION, credits=CAPTION_REGENERATION_CREDITS,
+        reference=f"project:{project.id}:caption:{body.language.value}",
+    )
+    caption = await get_content_generation_provider().generate_caption(
+        project.topic, generation_language(body.language.value), background=await _project_background(db, project),
+        audience=project.audience, tone=project.tone,
+    )
+    caption = await localize_asset(AssetKey.CAPTION, caption, body.language.value)
+    caption = _with_footer(caption, await _caption_footer(db, project, body.language.value))
+    if variant is None:
+        _asset(project, AssetKey.CAPTION).content = caption
+    else:
+        variant.caption = caption
+    _reopen_review(project)
+    await db.commit()
+    return await _workspace(db, doctor, project_id)
+
+
+def _slides_using(project: ContentProject, image_id: int) -> list[str]:
+    """Saved slides with this background, e.g. ["English slide 2", "Hindi slide 2"]."""
+    carousel = _asset(project, AssetKey.CAROUSEL)
+    sources = [(project.language, ((carousel.content if carousel else None) or {}).get("slides", []))]
+    sources += [(v.language, v.slides) for v in project.language_variants]
+    return [
+        f"{language.value} slide {number}"
+        for language, slides in sources
+        for number, slide in enumerate(slides, start=1)
+        if (slide.get("background_image") or {}).get("image_id") == image_id
+    ]
+
+
+@router.post(
+    "/projects/{project_id}/background-images",
+    response_model=StudioWorkspaceOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_web_client)],
+)
+async def upload_background_image(
+    project_id: int, doctor: CurrentDoctor, db: DbSession, file: UploadFile = File(...)
+) -> StudioWorkspaceOut:
+    """Adds a photo to the project's background library (no credits). Putting it behind a
+    slide is a normal design edit, applied by Save to project."""
+    project, _ = await _load(db, doctor, project_id)
+    _require_assets(project)
+    if sum(not i.generated for i in project.studio_images) >= MAX_STUDIO_IMAGES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"A project can hold up to {MAX_STUDIO_IMAGES} background images. Remove one first.",
+        )
+    stored = await store_uploaded_image(file, f"studio-backgrounds/{doctor.id}/{project.id}", MAX_STUDIO_IMAGE_BYTES, "5MB")
+    project.studio_images.append(
+        ProjectStudioImage(
+            doctor_id=doctor.id,
+            storage_key=stored.key,
+            content_type=stored.content_type,
+            size_bytes=stored.size_bytes,
+            original_filename=file.filename,
+        )
+    )
+    await db.commit()
+    return await _workspace(db, doctor, project_id)
+
+
+@router.delete(
+    "/projects/{project_id}/background-images/{image_id}",
+    response_model=StudioWorkspaceOut,
+    dependencies=[Depends(require_web_client)],
+)
+async def delete_background_image(project_id: int, image_id: int, doctor: CurrentDoctor, db: DbSession) -> StudioWorkspaceOut:
+    """Removes a photo from the library. Refused while a saved slide still uses it, so
+    approved content never loses its background behind the doctor's back."""
+    project, _ = await _load(db, doctor, project_id)
+    image = next((i for i in project.studio_images if i.id == image_id), None)
+    if image is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Background image not found on this project")
+    if used := _slides_using(project, image_id):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This image is the background of {', '.join(used)}. Remove it from those slides and save first.",
+        )
+    storage_key = image.storage_key
+    project.studio_images.remove(image)
+    await db.commit()
+    await delete_stored_image(storage_key)
+    return await _workspace(db, doctor, project_id)
+
+
+@router.post(
+    "/projects/{project_id}/backgrounds/regenerate",
+    response_model=StudioBackgroundsOut,
+    dependencies=[Depends(require_web_client)],
+)
+async def regenerate_backgrounds(
+    project_id: int, body: BackgroundRegenerateRequest, doctor: CurrentDoctor, db: DbSession
+) -> StudioBackgroundsOut:
+    """New AI backgrounds for the slides being edited (credits and one image, like the
+    project page's carousel choice). They join the library and come back laid out per slide
+    for the editor to show; Save to project applies them, so unsaved edits are never lost.
+
+    Older AI backgrounds that no saved slide and no slide of this draft uses are cleared
+    first, so regenerating again and again doesn't pile up unused pictures."""
+    project, _ = await _load(db, doctor, project_id)
+    _require_assets(project)
+    carousel = _asset(project, AssetKey.CAROUSEL)
+    await spend(
+        db, doctor, SpendAction.ASSET_REGENERATION, credits=BACKGROUND_REGENERATION_CREDITS, images=1,
+        reference=f"asset:{carousel.id}:backgrounds:{body.language.value}",
+    )
+    stale = prune_generated_backgrounds(project, keep=_draft_image_ids(body.slides))
+    rendered = await render_carousel_backgrounds(
+        get_content_generation_provider(),
+        in_brand_colours(get_image_generation_provider(), await doctor_colours(db, doctor.id)), project,
+        [{"heading": s.heading, "body": s.body} for s in body.slides],
+        reference_images=await _load_reference_images(project),
+    )
+    layout = await store_backgrounds(db, project, rendered, len(body.slides))
+    await db.commit()
+    for key in stale:
+        await delete_stored_image(key)
+    return StudioBackgroundsOut(
+        workspace=await _workspace(db, doctor, project_id),
+        slide_backgrounds=[SlideBackgroundImage.model_validate(b) for b in layout if b is not None],
+    )
+
+
+def _draft_image_ids(slides) -> set[int]:
+    """Every studio image an unsaved draft shows: backgrounds and template pictures."""
+    ids = {s.background_image.image_id for s in slides if s.background_image}
+    return ids | {s.template.image.image_id for s in slides if s.template and s.template.image}
+
+
+@router.post(
+    "/projects/{project_id}/pictures/regenerate",
+    response_model=StudioPictureOut,
+    dependencies=[Depends(require_web_client)],
+)
+async def regenerate_picture(
+    project_id: int, body: PictureRegenerateRequest, doctor: CurrentDoctor, db: DbSession
+) -> StudioPictureOut:
+    """"Regenerate image" on one slide of a designed template: a new picture for that
+    slide's picture box only (not a background), made for its current words and the topic,
+    at the box's shape and in the template's style. One credit and one image. It joins the
+    library and comes back for the editor to show; Save to project applies it. Every other
+    picture stays as it is."""
+    project, _ = await _load(db, doctor, project_id)
+    _require_assets(project)
+    template = get_template(project.template_layout)
+    if template is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only a designed template's slides have pictures.")
+    if body.slide_index >= len(body.slides) or body.slide_index >= len(template.slides) or not template.slides[body.slide_index].image:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That slide has no picture to regenerate.")
+    slide = body.slides[body.slide_index]
+    carousel = _asset(project, AssetKey.CAROUSEL)
+    await spend(
+        db, doctor, SpendAction.ASSET_REGENERATION, credits=PICTURE_REGENERATION_CREDITS, images=1,
+        reference=f"asset:{carousel.id}:picture:{body.slide_index}",
+    )
+    stale = prune_generated_backgrounds(project, keep=_draft_image_ids(body.slides))
+    spec = await get_content_generation_provider().generate_template_image_spec(
+        project.topic, template, body.slide_index, (slide.template.model_dump() if slide.template else {"title": slide.heading}),
+        project.audience, reference_images=await _load_reference_images(project),
+    )
+    images = in_brand_colours(get_image_generation_provider(), await doctor_colours(db, doctor.id))
+    [image] = await images.render_images([spec])
+    row = await store_picture(db, project, image)
+    await db.commit()
+    for key in stale:
+        await delete_stored_image(key)
+    return StudioPictureOut(workspace=await _workspace(db, doctor, project_id), image=TemplateImage(image_id=row.id))

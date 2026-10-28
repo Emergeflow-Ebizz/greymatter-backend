@@ -8,6 +8,7 @@ from alembic import context
 
 from app.core.config import settings
 from app.core.db import Base
+from app.core.rds_iam import attach_rds_iam_auth, rds_ssl_connect_args, should_use_rds_iam_auth
 from app.models import *  # noqa: F401,F403 - registers all models on Base.metadata
 
 config = context.config
@@ -33,7 +34,26 @@ def do_run_migrations(connection) -> None:
 
 
 async def run_migrations_online() -> None:
-    connectable = async_engine_from_config(config.get_section(config.config_ini_section, {}), prefix="sqlalchemy.", poolclass=pool.NullPool)
+    using_rds_iam = should_use_rds_iam_auth(settings.database_url, settings.rds_host, settings.rds_iam_auth)
+    connectable = async_engine_from_config(
+        config.get_section(config.config_ini_section, {}),
+        prefix="sqlalchemy.",
+        poolclass=pool.NullPool,
+        connect_args=rds_ssl_connect_args(using_rds_iam),
+    )
+    if using_rds_iam:
+        # Same IAM-token do_connect wiring as app.core.db.engine - Alembic must
+        # authenticate to RDS the same way the application does.
+        attach_rds_iam_auth(
+            connectable,
+            host=settings.rds_host,
+            port=int(settings.rds_port) if settings.rds_port else 5432,
+            username=settings.rds_username,
+            region=settings.aws_region,
+            access_key=settings.aws_access_key_id,
+            secret_key=settings.aws_secret_access_key,
+        )
+
     async with connectable.connect() as connection:
         await connection.run_sync(do_run_migrations)
     await connectable.dispose()

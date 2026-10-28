@@ -19,6 +19,8 @@ class ContentType(str, enum.Enum):
     REEL_CONTENT = "Reel content"
     VIDEO_SCRIPT = "Video script"
     IMAGES = "Images"
+    ALL = "All"
+    """Every asset type at once; a single type generates only its own assets."""
 
 
 class ProjectStatus(str, enum.Enum):

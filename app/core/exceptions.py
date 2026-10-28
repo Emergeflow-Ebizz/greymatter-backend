@@ -11,3 +11,12 @@ class PlanUpgradeRequiredError(Exception):
     def __init__(self, message: str, required_tier: str):
         self.message = message
         self.required_tier = required_tier
+
+
+class WebOnlyFeatureError(Exception):
+    """Raised when the mobile app calls a web-only feature (the Content Studio). `message`
+    is shown to the doctor as-is, so it tells them where to go instead."""
+
+    def __init__(self, message: str, web_url: str):
+        self.message = message
+        self.web_url = web_url

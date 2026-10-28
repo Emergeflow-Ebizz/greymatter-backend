@@ -15,6 +15,11 @@ class Notification(Base):
     action_label: Mapped[str | None] = mapped_column(String(100))
     go_target: Mapped[str | None] = mapped_column(String(100))
     """Screen the notification deep-links to, e.g. 'preview', 'review', 'project', 'pricing'."""
+    project_id: Mapped[int | None] = mapped_column(
+        ForeignKey("content_projects.id", ondelete="SET NULL", name="fk_notifications_project_id")
+    )
+    """The project a 'project'/'review'/'preview' notification is about, so clients can open
+    that project directly instead of the projects list. Null for account-level notifications."""
     read: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 

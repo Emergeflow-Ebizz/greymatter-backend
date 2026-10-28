@@ -1,0 +1,173 @@
+"""The create page's ideas step: five ideas for the chosen options, Refine with the doctor's
+own description, and creating the project from the accepted idea. Mock providers only:
+nothing is really generated."""
+
+import pytest
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.enums import PlanTier
+from app.services.providers.common import generation_background
+from tests.api.helpers import auth_headers, register_doctor, seed_plan_definitions
+from tests.api.test_generation_grounding import _Recorder, _use
+from tests.api.test_studio_editor import _set_tier
+
+_CHOICES = {"topic": "Blood pressure basics", "content_type": "Carousel", "audience": "Adults 40+", "tone": "Reassuring"}
+
+
+class _IdeaRecorder(_Recorder):
+    async def generate_content_ideas(self, *args, **kwargs):
+        self.calls.append(("ideas", kwargs.get("language"), kwargs))
+        return await super().generate_content_ideas(*args, **kwargs)
+
+
+async def _doctor(client: AsyncClient, db_session: AsyncSession, email: str):
+    await seed_plan_definitions(db_session)
+    body = await register_doctor(client, email=email)
+    return body, auth_headers(body["access_token"])
+
+
+@pytest.mark.asyncio
+async def test_generate_ideas_returns_five_for_free(client: AsyncClient, db_session: AsyncSession):
+    body, headers = await _doctor(client, db_session, "ideas@example.com")
+    usage = (await client.get("/api/v1/plans/usage", headers=headers)).json()
+    recorder = _IdeaRecorder()
+
+    with _use(recorder):
+        response = await client.post("/api/v1/projects/ideas", json=_CHOICES, headers=headers)
+
+    assert response.status_code == 200, response.text
+    ideas = response.json()["ideas"]
+    assert len(ideas) == 5 and all(i["title"] and i["hook"] and i["plan"] for i in ideas)
+    assert len({i["title"] for i in ideas}) == 5
+    [(name, language, kwargs)] = recorder.calls
+    assert name == "ideas" and language == "English"
+    assert kwargs["count"] == 5 and kwargs["details"] == "" and kwargs["previous"] == []
+    assert (await client.get("/api/v1/plans/usage", headers=headers)).json() == usage  # free, like the strategy
+    # No project is made until an idea is accepted.
+    assert (await client.get("/api/v1/projects", headers=headers)).json() == []
+
+
+@pytest.mark.asyncio
+async def test_refine_sends_the_description_and_the_ideas_already_seen(client: AsyncClient, db_session: AsyncSession):
+    _, headers = await _doctor(client, db_session, "refine@example.com")
+    first = (await client.post("/api/v1/projects/ideas", json=_CHOICES, headers=headers)).json()["ideas"]
+    recorder = _IdeaRecorder()
+
+    with _use(recorder):
+        response = await client.post(
+            "/api/v1/projects/ideas",
+            json={**_CHOICES, "details": "  For newly diagnosed patients who skip their pills  ",
+                  "previous": [i["title"] for i in first]},
+            headers=headers,
+        )
+
+    assert response.status_code == 200, response.text
+    refined = response.json()["ideas"]
+    assert len(refined) == 5 and not {i["title"] for i in refined} & {i["title"] for i in first}
+    assert all("newly diagnosed" in i["plan"] for i in refined)
+    [(_, _, kwargs)] = recorder.calls
+    assert kwargs["previous"] == [i["title"] for i in first]
+    assert "skip their pills" in kwargs["details"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [{"topic": ""}, {"details": "x" * 1001}, {"previous": ["t"] * 21}, {"previous": ["x" * 201]}, {"content_type": "Poster"}],
+)
+async def test_ideas_validate_their_input(client: AsyncClient, db_session: AsyncSession, change: dict):
+    _, headers = await _doctor(client, db_session, f"ideas422-{len(str(change))}@example.com")
+    response = await client.post("/api/v1/projects/ideas", json={**_CHOICES, **change}, headers=headers)
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_ideas_check_the_plan_before_writing_anything(client: AsyncClient, db_session: AsyncSession):
+    body, headers = await _doctor(client, db_session, "ideastier@example.com")
+    recorder = _IdeaRecorder()
+    with _use(recorder):
+        hindi = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "language": "Hindi"}, headers=headers)
+        missing = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "template_id": 999999}, headers=headers)
+    assert hindi.status_code == 403 and missing.status_code == 404
+    assert recorder.calls == []
+
+    await _set_tier(db_session, body["doctor"]["id"], PlanTier.PRO)
+    response = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "language": "Hindi"}, headers=headers)
+    assert response.status_code == 200
+    assert (await client.post("/api/v1/projects/ideas", json=_CHOICES)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_the_accepted_idea_becomes_the_strategy_behind_every_asset(client: AsyncClient, db_session: AsyncSession):
+    _, headers = await _doctor(client, db_session, "accept@example.com")
+    idea = {"title": "The salt you don't see", "hook": "Your dal might be saltier than your chips.",
+            "plan": "Where hidden salt hides in home cooking, and two easy swaps."}
+    recorder = _IdeaRecorder()
+
+    with _use(recorder):
+        response = await client.post(
+            "/api/v1/projects", json={**_CHOICES, "name": _CHOICES["topic"], "idea": idea}, headers=headers,
+        )
+        assert response.status_code == 201, response.text
+        project = response.json()
+        approved = await client.post(f"/api/v1/projects/{project['id']}/strategy/approve", headers=headers)
+        assert approved.status_code == 200
+
+    strategy = project["strategy_text"]
+    assert strategy == ('The salt you don\'t see\n\nHook: "Your dal might be saltier than your chips."\n\n'
+                        "Where hidden salt hides in home cooking, and two easy swaps.")
+    # No strategy is written for it: the package is the only call, and it carries the idea.
+    assert [(name, background) for name, _, background in recorder.calls] == [
+        ("package", generation_background(plan=strategy)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_idea_must_be_complete(client: AsyncClient, db_session: AsyncSession):
+    _, headers = await _doctor(client, db_session, "badidea@example.com")
+    response = await client.post(
+        "/api/v1/projects", json={**_CHOICES, "name": "x", "idea": {"title": "t", "hook": "", "plan": "p"}}, headers=headers,
+    )
+    assert response.status_code == 422
+    # Without an idea (the mobile app) the strategy is still written for the topic.
+    response = await client.post("/api/v1/projects", json={**_CHOICES, "name": "x"}, headers=headers)
+    assert response.status_code == 201 and response.json()["strategy_text"]
+
+
+@pytest.mark.asyncio
+async def test_refine_rewrites_only_the_one_idea(client: AsyncClient, db_session: AsyncSession):
+    _, headers = await _doctor(client, db_session, "refineone@example.com")
+    idea = {"title": "The everyday moment", "hook": "You feel fine, so why check?", "plan": "Why checks matter without symptoms."}
+
+    class _One(_IdeaRecorder):
+        async def refine_content_idea(self, *args, **kwargs):
+            self.calls.append(("refine", args, kwargs))
+            return await super().refine_content_idea(*args, **kwargs)
+
+        async def generate_content_ideas(self, *args, **kwargs):  # must not be called
+            raise AssertionError("Refine must not write five new ideas")
+
+    recorder = _One()
+    with _use(recorder):
+        response = await client.post(
+            "/api/v1/projects/ideas/refine",
+            json={**_CHOICES, "idea": idea, "details": "  For people who skip their tablets  "}, headers=headers,
+        )
+    assert response.status_code == 200, response.text
+    refined = response.json()["idea"]
+    assert refined["title"] == "Refined: The everyday moment" and "skip their tablets" in refined["plan"]
+    [(name, args, kwargs)] = recorder.calls
+    assert name == "refine"
+    topic, label, audience, tone, sent_idea, details = args
+    assert (topic, label, audience, tone) == ("Blood pressure basics", "Carousel", "Adults 40+", "Reassuring")
+    assert sent_idea.title == idea["title"] and details == "For people who skip their tablets"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"details": ""}, {"details": "x" * 1001}, {"idea": {"title": "t", "hook": "", "plan": "p"}}])
+async def test_refine_needs_an_idea_and_a_description(client: AsyncClient, db_session: AsyncSession, change: dict):
+    _, headers = await _doctor(client, db_session, f"refinebad-{len(str(change))}@example.com")
+    body = {**_CHOICES, "idea": {"title": "t", "hook": "h", "plan": "p"}, "details": "more detail", **change}
+    response = await client.post("/api/v1/projects/ideas/refine", json=body, headers=headers)
+    assert response.status_code == 422

@@ -12,3 +12,5 @@ class TemplateOut(BaseModel):
     required_tier: PlanTier
     description: str
     unlocked: bool
+    layout: str | None = None
+    """A designed carousel template's key, or None for a plain one."""

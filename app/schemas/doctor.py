@@ -1,8 +1,24 @@
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from app.models.enums import PlanTier
+from app.services.providers.storage.registry import get_storage_provider
+
+_URL_PREFIXES = ("http://", "https://", "file://")
+
+
+def _resolve_display_url(value: str | None) -> str | None:
+    """`Doctor.photo_url`/`logo_url` store a bare storage key (e.g.
+    "doctor-photos/5/<uuid>.png"), not a URL - this turns it into something a client can
+    actually load from, generating a fresh presigned S3 URL on every read.
+
+    Rows written before this change (or set directly via PATCH /users/me with an
+    arbitrary external URL) may already hold a full URL - those pass through unchanged
+    rather than being mistaken for a storage key."""
+    if not value or value.startswith(_URL_PREFIXES):
+        return value
+    return get_storage_provider().get_display_url(value)
 
 
 class DoctorProfile(BaseModel):
@@ -24,6 +40,12 @@ class DoctorProfile(BaseModel):
     plan_tier: PlanTier
     passcode_lock_enabled: bool
     two_factor_enabled: bool
+
+    @model_validator(mode="after")
+    def _resolve_image_urls(self) -> "DoctorProfile":
+        self.photo_url = _resolve_display_url(self.photo_url)
+        self.logo_url = _resolve_display_url(self.logo_url)
+        return self
 
 
 class DoctorProfileUpdate(BaseModel):

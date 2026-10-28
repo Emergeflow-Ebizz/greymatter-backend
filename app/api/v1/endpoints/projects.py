@@ -1,5 +1,7 @@
-from fastapi import APIRouter, HTTPException, status
-from sqlalchemy import select
+import logging
+
+from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
 from app.core.deps import CurrentDoctor, DbSession
@@ -7,38 +9,89 @@ from app.core.exceptions import PlanUpgradeRequiredError, QuotaExceededError
 from app.models.enums import (
     AssetKey,
     AssetStatus,
+    ContentType,
     Language,
     PlanTier,
     ProjectStatus,
     SpendAction,
 )
-from app.models.project import ContentAsset, ContentProject
+from app.models.project import ContentAsset, ContentProject, ProjectReferenceImage
+from app.models.settings import DoctorSettings
 from app.models.template import Template
-from app.models.weekly_plan import WeeklyPlanDay
-from app.schemas.project import ExportRequest, MarkReviewedRequest, ProjectCreate, ProjectListOut, ProjectOut
+from app.models.weekly_plan import WeeklyPlan, WeeklyPlanDay
+from app.schemas.project import (
+    AssetContentUpdate,
+    IDEA_COUNT,
+    CarouselBackgroundRequest,
+    ContentIdeaOut,
+    ExportRequest,
+    MarkReviewedRequest,
+    ProjectCreate,
+    IdeaRefinedOut,
+    IdeaRefineRequest,
+    ProjectIdeasOut,
+    ProjectIdeasRequest,
+    ProjectListOut,
+    ProjectOut,
+    ProjectUpdate,
+)
+from app.services.image_uploads import delete_stored_image, store_uploaded_image
+from app.services.providers.common import DEFAULT_VIDEO_SECONDS, ContentIdea, ReferenceImage, generation_background
 from app.services.providers.content_generation.base import ContentGenerationProvider
 from app.services.providers.content_generation.registry import get_content_generation_provider
 from app.services.providers.image_generation.base import ImageGenerationProvider
 from app.services.providers.image_generation.registry import get_image_generation_provider
+from app.schemas.studio import StudioDesign, TemplateBackground
+from app.services.carousel_generation import (
+    attach_backgrounds,
+    build_carousel_draft,
+    carousel_content,
+    prune_generated_backgrounds,
+    render_carousel_backgrounds,
+    saved_backgrounds,
+    store_backgrounds,
+    with_backgrounds,
+)
+from app.services.content_package_pipeline import assets_for_types, content_types_label, generate_project_content
+from app.services.localization import generation_language, localize_asset, localize_text
 from app.services.providers.social_publish.registry import get_social_publish_provider
+from app.services.providers.storage.registry import get_storage_provider
+from app.services.carousel_templates import get_template
+from app.services.brand_colours import doctor_colours, in_brand_colours
+from app.services.studio_design import brand_background, default_design
 from app.services.usage_service import require_tier, spend
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/projects", tags=["projects"])
 
-_ASSET_PLAN = [
-    (AssetKey.CAROUSEL, "carousel"),
-    (AssetKey.IMAGES, "images"),
-    (AssetKey.REEL, "reel"),
-    (AssetKey.SCRIPT, "script"),
-    (AssetKey.CAPTION, "caption"),
-    (AssetKey.POST, "post"),
-]
+# Per-asset regeneration: the standalone image set's size, which assets read the project's
+# reference images, and the images each regeneration renders (for the usage quota).
+_IMAGE_SET_SIZE = 4
+_VISUAL_ASSET_KEYS = {AssetKey.CAROUSEL, AssetKey.IMAGES, AssetKey.POST}
+_IMAGES_PER_REGENERATION = {AssetKey.IMAGES: 1, AssetKey.POST: 1, AssetKey.CAROUSEL: 1}
+
+MAX_REFERENCE_IMAGES = 5
+# Images are sent to the content model base64-encoded, and the API caps each image at
+# 5MB; 3.75MB of raw bytes stays under that once encoded (base64 adds a third).
+MAX_REFERENCE_IMAGE_BYTES = int(3.75 * 1024 * 1024)
+
+# New backgrounds behind unchanged slide text: a small text call plus one image batch.
+BACKGROUND_REGENERATION_CREDITS = 2
+# Namespace for the per-project advisory lock held while its content is generated.
+_GENERATION_LOCK = 7303
+
 
 
 async def _get_owned_project(db: DbSession, doctor_id: int, project_id: int) -> ContentProject:
     result = await db.execute(
         select(ContentProject)
-        .options(selectinload(ContentProject.assets))
+        .options(
+            selectinload(ContentProject.assets),
+            selectinload(ContentProject.reference_images),
+            selectinload(ContentProject.language_variants),
+            selectinload(ContentProject.studio_images),
+        )
         .where(ContentProject.id == project_id, ContentProject.doctor_id == doctor_id)
     )
     project = result.scalar_one_or_none()
@@ -47,8 +100,12 @@ async def _get_owned_project(db: DbSession, doctor_id: int, project_id: int) -> 
     return project
 
 
-@router.post("", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
-async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+async def _check_choices(
+    db: DbSession, doctor: CurrentDoctor, body: ProjectCreate | ProjectIdeasRequest
+) -> WeeklyPlanDay | None:
+    """The create page's plan checks (language, template), shared by the ideas step and
+    project creation so a choice above the plan is caught before any idea is written.
+    Returns the weekly-plan day the topic came from, if it is still free."""
     if body.language != Language.ENGLISH:
         try:
             require_tier(doctor, PlanTier.PRO, "Multilingual output")
@@ -60,22 +117,82 @@ async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSessi
         template = result.scalar_one_or_none()
         if template is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+        if template.layout and not {ContentType.CAROUSEL, ContentType.ALL} & set(body.content_types):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"{template.name} is a carousel template: include Carousel (or All) in the content.",
+            )
         try:
             require_tier(doctor, template.required_tier, template.name)
         except PlanUpgradeRequiredError as exc:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=exc.message) from exc
 
-    provider = get_content_generation_provider()
-    strategy_text = await provider.generate_strategy(body.topic, body.content_type.value, body.audience, body.tone)
+    if body.weekly_plan_day_id is None:
+        return None
+    return await db.scalar(
+        select(WeeklyPlanDay)
+        .join(WeeklyPlan)
+        .where(
+            WeeklyPlanDay.id == body.weekly_plan_day_id,
+            WeeklyPlanDay.project_id.is_(None),
+            WeeklyPlan.doctor_id == doctor.id,
+        )
+    )
+
+
+def _strategy_from_idea(idea: ContentIdeaOut) -> str:
+    return f'{idea.title.strip()}\n\nHook: "{idea.hook.strip()}"\n\n{idea.plan.strip()}'
+
+
+@router.post("/ideas", response_model=ProjectIdeasOut)
+async def suggest_project_ideas(body: ProjectIdeasRequest, doctor: CurrentDoctor, db: DbSession) -> ProjectIdeasOut:
+    """The create page's "Generate ideas": five different ideas (title, hook, plan) for the
+    chosen topic and options, before any project exists. With `details` (Refine) the ideas
+    follow the doctor's own description too. Free, like the strategy it replaces."""
+    day = await _check_choices(db, doctor, body)
+    ideas = await get_content_generation_provider().generate_content_ideas(
+        body.topic.strip(), content_types_label(body.content_types), body.audience, body.tone, language=body.language.value,
+        count=IDEA_COUNT, details=body.details, previous=body.previous,
+        background=generation_background(article=_day_background(day)),
+    )
+    return ProjectIdeasOut(ideas=[ContentIdeaOut(title=i.title, hook=i.hook, plan=i.plan) for i in ideas])
+
+
+@router.post("/ideas/refine", response_model=IdeaRefinedOut)
+async def refine_project_idea(body: IdeaRefineRequest, doctor: CurrentDoctor, db: DbSession) -> IdeaRefinedOut:
+    """Refine on one idea: that idea rewritten to follow the doctor's description, keeping
+    the choices on the page. The other ideas stay as they are. One small call; free, like
+    the ideas themselves."""
+    day = await _check_choices(db, doctor, body)
+    refined = await get_content_generation_provider().refine_content_idea(
+        body.topic.strip(), content_types_label(body.content_types), body.audience, body.tone,
+        ContentIdea(title=body.idea.title, hook=body.idea.hook, plan=body.idea.plan), body.details.strip(),
+        language=body.language.value, background=generation_background(article=_day_background(day)),
+    )
+    return IdeaRefinedOut(idea=ContentIdeaOut(title=refined.title, hook=refined.hook, plan=refined.plan))
+
+
+@router.post("", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
+async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    day = await _check_choices(db, doctor, body)
+    if body.idea is not None:
+        strategy_text = _strategy_from_idea(body.idea)
+    else:
+        strategy_text = await get_content_generation_provider().generate_strategy(
+            body.topic, content_types_label(body.content_types), body.audience, body.tone,
+            background=generation_background(article=_day_background(day)),
+        )
 
     project = ContentProject(
         doctor_id=doctor.id,
         name=body.name,
         topic=body.topic,
         content_type=body.content_type,
+        chosen_content_types=[t.value for t in body.content_types] if len(body.content_types) > 1 else None,
         language=body.language,
         audience=body.audience,
         tone=body.tone,
+        video_seconds=body.video_seconds if AssetKey.SCRIPT in assets_for_types(body.content_types) else None,
         template_id=body.template_id,
         weekly_plan_day_id=body.weekly_plan_day_id,
         strategy_text=strategy_text,
@@ -83,13 +200,8 @@ async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSessi
     db.add(project)
     await db.flush()
 
-    if body.weekly_plan_day_id is not None:
-        result = await db.execute(
-            select(WeeklyPlanDay).where(WeeklyPlanDay.id == body.weekly_plan_day_id, WeeklyPlanDay.project_id.is_(None))
-        )
-        day = result.scalar_one_or_none()
-        if day is not None:
-            day.project_id = project.id
+    if day is not None:
+        day.project_id = project.id
 
     await db.commit()
     return await _project_out(db, doctor.id, project.id)
@@ -110,8 +222,35 @@ async def get_project(project_id: int, doctor: CurrentDoctor, db: DbSession) -> 
     return ProjectOut.model_validate(project)
 
 
+@router.patch("/{project_id}", response_model=ProjectOut)
+async def update_project(project_id: int, body: ProjectUpdate, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    project = await _get_owned_project(db, doctor.id, project_id)
+
+    if body.template_id is not None and body.template_id != project.template_id:
+        result = await db.execute(select(Template).where(Template.id == body.template_id))
+        template = result.scalar_one_or_none()
+        if template is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+        try:
+            require_tier(doctor, template.required_tier, template.name)
+        except PlanUpgradeRequiredError as exc:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=exc.message) from exc
+        project.template_id = body.template_id
+
+    if body.name is not None:
+        project.name = body.name
+
+    await db.commit()
+    return await _project_out(db, doctor.id, project.id)
+
+
 @router.post("/{project_id}/strategy/approve", response_model=ProjectOut)
 async def approve_strategy(project_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    """Approves the strategy and generates every asset. The charge, the approval and the
+    content are one transaction: if generation fails, nothing is saved or charged and the
+    project can simply be approved again (never left half-made, "generating" forever)."""
+    # One generation per project at a time: a second click waits here, then sees it done.
+    await db.execute(select(func.pg_advisory_xact_lock(_GENERATION_LOCK, project_id)))
     project = await _get_owned_project(db, doctor.id, project_id)
     if project.strategy_approved:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Strategy already approved")
@@ -123,44 +262,210 @@ async def approve_strategy(project_id: int, doctor: CurrentDoctor, db: DbSession
 
     project.strategy_approved = True
     project.status = ProjectStatus.GENERATING
-    for key, _ in _ASSET_PLAN:
-        db.add(ContentAsset(project_id=project.id, key=key, status=AssetStatus.GENERATING))
-    await db.commit()
+    # Only the content type's own assets (all six for "All").
+    for key in assets_for_types(project.content_types):
+        # Append through the relationship (not db.add with a bare project_id) so the
+        # already-loaded `project.assets` collection stays in sync - this session has
+        # expire_on_commit=False, so a bare db.add() here would leave the in-memory
+        # collection stale (empty) for the rest of this request, even though the row is
+        # correctly persisted. _project_out's re-query below would then hand the caller
+        # an empty `assets: []` right after approval despite the DB having 6 rows.
+        project.assets.append(ContentAsset(key=key, status=AssetStatus.GENERATING))
+    await db.flush()
 
-    await _generate_all_assets(db, project)
+    stale = await _generate_all_assets(db, project)
     project.status = ProjectStatus.IN_REVIEW
     await db.commit()
+    await _delete_stored(stale)
     return await _project_out(db, doctor.id, project.id)
 
 
-async def _generate_all_assets(db: DbSession, project: ContentProject) -> None:
+@router.post("/{project_id}/regenerate", response_model=ProjectOut)
+async def regenerate_all_assets(project_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    """Regenerates every asset of the project in one go (the project page's "All" tab),
+    with the same single content-model call as the first generation. Reopens the review."""
+    project = await _get_owned_project(db, doctor.id, project_id)
+    if not project.strategy_approved or not project.assets:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approve the strategy to generate content first.")
+    try:
+        await spend(db, doctor, SpendAction.ASSET_REGENERATION, credits=12, images=4, reference=f"project:{project_id}:all")
+    except (QuotaExceededError, PlanUpgradeRequiredError) as exc:
+        raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.message) from exc
+
+    for asset in project.assets:
+        asset.status = AssetStatus.GENERATING
+    await db.flush()
+    stale = await _generate_all_assets(db, project)
+    project.status = ProjectStatus.IN_REVIEW
+    project.reviewed = False
+    await db.commit()
+    await _delete_stored(stale)
+    return await _project_out(db, doctor.id, project.id)
+
+
+async def _delete_stored(keys: list[str]) -> None:
+    for key in keys:
+        await delete_stored_image(key)
+
+
+async def _generate_all_assets(db: DbSession, project: ContentProject) -> list[str]:
+    """Bulk generation of all the project's assets: exactly one content-model call
+    (generate_project_content -> generate_content_package) and one parallel image batch.
+    Per-asset regeneration (regenerate_asset/_fill_asset below) stays call-by-call, so
+    regenerating one asset never regenerates the others.
+
+    Returns the storage keys of AI backgrounds the new carousel replaced, for the caller to
+    delete once committed."""
     content_provider = get_content_generation_provider()
-    image_provider = get_image_generation_provider()
+    image_provider = in_brand_colours(get_image_generation_provider(), await doctor_colours(db, project.doctor_id))
+
+    content_by_key, carousel = await generate_project_content(
+        content_provider,
+        image_provider,
+        project.topic,
+        content_types_label(project.content_types),
+        project.audience,
+        project.tone,
+        project.language.value,
+        reference_images=await _load_reference_images(project),
+        background=await _project_background(db, project),
+        # The project's own assets: older "All" projects also hold an image set.
+        parts={asset.key for asset in project.assets} or set(assets_for_types(project.content_types)),
+        carousel_template=get_template(project.template_layout),
+        video_seconds=project.video_seconds or DEFAULT_VIDEO_SECONDS,
+    )
+
+    if AssetKey.CAPTION in content_by_key:
+        content_by_key[AssetKey.CAPTION] = _with_footer(content_by_key[AssetKey.CAPTION], await _caption_footer(db, project))
+    if carousel is not None:
+        content_by_key[AssetKey.CAROUSEL] = await attach_backgrounds(db, project, carousel)
+
     result = await db.execute(select(ContentAsset).where(ContentAsset.project_id == project.id))
     for asset in result.scalars().all():
-        await _fill_asset(asset, project, content_provider, image_provider)
+        asset.content = content_by_key[asset.key]
+        asset.status = AssetStatus.READY
     await db.flush()
+    return prune_generated_backgrounds(project)
+
+
+def _day_background(day: WeeklyPlanDay | None) -> str:
+    """The news article behind a weekly-plan day, as "title: summary (publisher)" for the
+    content model, so the copy explains that story rather than just its headline. Empty for
+    days with no article (Trending topics, regenerated ideas)."""
+    if day is None or not day.source_url or day.source_name == "Trending":
+        return ""
+    text = day.source_title or day.topic
+    if day.source_description and day.source_description.strip():
+        text += f": {day.source_description.strip()}"
+    return text + (f" ({day.source_name})" if day.source_name else "")
+
+
+async def _project_background(db: DbSession, project: ContentProject) -> str:
+    """What every asset is generated from besides the topic: the strategy the doctor
+    approved and, for a weekly-plan topic, its news article."""
+    article = ""
+    if project.weekly_plan_day_id is not None:
+        day = await db.get(WeeklyPlanDay, project.weekly_plan_day_id)
+        # A day regenerated or replaced since holds a different idea (project_id cleared).
+        article = _day_background(day) if day is not None and day.project_id == project.id else ""
+    return generation_background(article=article, plan=project.strategy_text or "")
+
+
+async def _caption_footer(db: DbSession, project: ContentProject, language: str | None = None) -> str:
+    """The lines Content preferences say every caption carries: the doctor's disclaimer,
+    and - with "Always append citations" on - the real source article when the project was
+    started from a weekly-plan day that still holds it. Nothing is invented: no source,
+    no citation line. The disclaimer is translated into the caption's language (`language`,
+    else the project's) like the caption itself; the source line names the article as published."""
+    prefs = await db.scalar(select(DoctorSettings).where(DoctorSettings.doctor_id == project.doctor_id))
+    if prefs is None:
+        return ""
+    lines = []
+    if prefs.always_append_citations and project.weekly_plan_day_id is not None:
+        day = await db.get(WeeklyPlanDay, project.weekly_plan_day_id)
+        # A day regenerated or replaced since holds a different idea (project_id cleared).
+        if day is not None and day.project_id == project.id and day.source_name and day.source_name != "Trending":
+            lines.append(f"Source: {day.source_name}" + (f" - {day.source_url}" if day.source_url else ""))
+    if prefs.disclaimer_text and prefs.disclaimer_text.strip():
+        lines.append(await localize_text(prefs.disclaimer_text.strip(), language or project.language.value))
+    return "\n".join(lines)
+
+
+def _with_footer(caption_content: dict, footer: str) -> dict:
+    if not footer:
+        return caption_content
+    return {**caption_content, "caption": f"{caption_content.get('caption', '').rstrip()}\n\n{footer}"}
+
+
+async def _load_reference_images(project: ContentProject) -> list[ReferenceImage]:
+    """Reads the project's uploads back from storage for the content model. A missing
+    object is skipped rather than failing generation - the images only guide visuals."""
+    storage = get_storage_provider()
+    images: list[ReferenceImage] = []
+    for row in project.reference_images:
+        try:
+            images.append(ReferenceImage(media_type=row.content_type, data=await storage.read(row.storage_key)))
+        except FileNotFoundError:
+            logger.warning("Reference image %s for project %s is missing from storage", row.id, project.id)
+    return images
 
 
 async def _fill_asset(
+    db: DbSession,
     asset: ContentAsset,
     project: ContentProject,
     content_provider: ContentGenerationProvider,
     image_provider: ImageGenerationProvider,
+    background: str = "",
 ) -> None:
+    # Reference images only steer visuals, so only the image-bearing assets read them back.
+    references = await _load_reference_images(project) if asset.key in _VISUAL_ASSET_KEYS else []
+    language = generation_language(project.language.value)
+
     if asset.key == AssetKey.CAROUSEL:
-        asset.content = {"slides": await content_provider.generate_carousel_slides(project.topic, project.content_type.value)}
+        draft = await build_carousel_draft(
+            content_provider, image_provider, project.topic, content_types_label(project.content_types), project.audience, project.tone,
+            reference_images=references, language=language, background=background,
+            template=get_template(project.template_layout),
+        )
+        # With TRANSLATION_PROVIDER=sarvam the slides came back in English: translate them.
+        draft.slides = (await localize_asset(AssetKey.CAROUSEL, {"slides": draft.slides}, project.language.value))["slides"]
+        asset.content = await attach_backgrounds(db, project, draft)
+        asset.status = AssetStatus.READY
+        return
+    if asset.key == AssetKey.POST:
+        post = await content_provider.generate_post_content(
+            project.topic, content_types_label(project.content_types), project.audience, project.tone,
+            language=language, reference_images=references, background=background,
+        )
+        urls = await image_provider.generate_images_from_specs([post["image_spec"]])
+        asset.content = {"urls": urls, "heading": post["heading"], "body": post["body"]}
     elif asset.key == AssetKey.IMAGES:
-        asset.content = {"urls": await image_provider.generate_images(project.topic, 4)}
-    elif asset.key == AssetKey.REEL:
-        asset.content = await content_provider.generate_video_script(project.topic, project.tone)
-    elif asset.key == AssetKey.SCRIPT:
-        asset.content = await content_provider.generate_video_script(project.topic, project.tone)
-    elif asset.key == AssetKey.CAPTION:
-        asset.content = await content_provider.generate_caption(project.topic, project.language.value)
-    elif asset.key == AssetKey.POST:
-        urls = await image_provider.generate_images(project.topic, 1)
+        count = _IMAGE_SET_SIZE
+        if references:
+            # Only a text-model call can look at the references, so it writes the image specs
+            # first; without references these assets skip it and go straight to the image model.
+            specs = await content_provider.generate_image_specs(
+                project.topic, content_types_label(project.content_types), project.audience, project.tone, count,
+                reference_images=references,
+            )
+            urls = await image_provider.generate_images_from_specs(specs)
+        else:
+            urls = await image_provider.generate_images(project.topic, count)
         asset.content = {"urls": urls}
+    elif asset.key in (AssetKey.REEL, AssetKey.SCRIPT):
+        asset.content = await content_provider.generate_video_script(
+            project.topic, project.tone, language=language, background=background,
+            length="reel" if asset.key == AssetKey.REEL else "video", audience=project.audience,
+            seconds=project.video_seconds or DEFAULT_VIDEO_SECONDS,
+        )
+    elif asset.key == AssetKey.CAPTION:
+        asset.content = await content_provider.generate_caption(
+            project.topic, language, background=background, audience=project.audience, tone=project.tone
+        )
+    # With TRANSLATION_PROVIDER=sarvam, text came back in English: translate it (a no-op otherwise).
+    if asset.content is not None and asset.key != AssetKey.IMAGES:
+        asset.content = await localize_asset(asset.key, asset.content, project.language.value)
     asset.status = AssetStatus.READY
 
 
@@ -171,24 +476,184 @@ async def regenerate_asset(asset_key: AssetKey, project_id: int, doctor: Current
         select(ContentAsset).where(ContentAsset.project_id == project.id, ContentAsset.key == asset_key)
     )
     asset = result.scalar_one_or_none()
+    if asset is None and project.strategy_approved and asset_key in assets_for_types(project.content_types):
+        # An asset the content type gained later (a video script's caption, for a project made
+        # before captions came with scripts): generating it adds it.
+        asset = ContentAsset(key=asset_key, status=AssetStatus.GENERATING)
+        project.assets.append(asset)
+        await db.flush()
     if asset is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found on this project")
 
     try:
-        images_cost = 1 if asset_key in (AssetKey.IMAGES, AssetKey.POST) else 0
+        images_cost = _IMAGES_PER_REGENERATION.get(asset_key, 0)
         await spend(db, doctor, SpendAction.ASSET_REGENERATION, credits=4, images=images_cost, reference=f"asset:{asset.id}")
     except (QuotaExceededError, PlanUpgradeRequiredError) as exc:
         raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.message) from exc
 
     asset.status = AssetStatus.GENERATING
     await db.flush()
-    await _fill_asset(asset, project, get_content_generation_provider(), get_image_generation_provider())
+    await _fill_asset(
+        db, asset, project, get_content_generation_provider(),
+        in_brand_colours(get_image_generation_provider(), await doctor_colours(db, project.doctor_id)),
+        background=await _project_background(db, project),
+    )
+    stale = prune_generated_backgrounds(project) if asset_key == AssetKey.CAROUSEL else []
+    if asset_key == AssetKey.CAPTION:
+        asset.content = _with_footer(asset.content, await _caption_footer(db, project))
 
     if project.status in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
         project.status = ProjectStatus.IN_REVIEW
         project.reviewed = False
 
     await db.commit()
+    await _delete_stored(stale)
+    return await _project_out(db, doctor.id, project.id)
+
+
+@router.post("/{project_id}/carousel/background", response_model=ProjectOut)
+async def set_carousel_background(
+    project_id: int, body: CarouselBackgroundRequest, doctor: CurrentDoctor, db: DbSession
+) -> ProjectOut:
+    """The project page's carousel choice. "image" renders fresh AI backgrounds behind the
+    current slides (credits and one image); "gradient" takes every photo off the slides and
+    draws the carousel on the doctor's brand gradient (free), keeping the pictures they had;
+    "restore" puts those pictures back (free). The words stay as they are, in every
+    language. Reopens the review, like any other carousel change."""
+    project = await _get_owned_project(db, doctor.id, project_id)
+    carousel = next((a for a in project.assets if a.key == AssetKey.CAROUSEL), None)
+    slides = ((carousel.content if carousel else None) or {}).get("slides") or []
+    if not slides:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Generate the carousel first.")
+
+    if body.mode == "restore":
+        layout = saved_backgrounds(project, carousel.content)
+        if not layout:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail="There are no earlier background images to go back to."
+            )
+    elif body.mode == "image":
+        try:
+            await spend(
+                db, doctor, SpendAction.ASSET_REGENERATION, credits=BACKGROUND_REGENERATION_CREDITS, images=1,
+                reference=f"asset:{carousel.id}:backgrounds",
+            )
+        except (QuotaExceededError, PlanUpgradeRequiredError) as exc:
+            raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.message) from exc
+        rendered = await render_carousel_backgrounds(
+            get_content_generation_provider(),
+            in_brand_colours(get_image_generation_provider(), await doctor_colours(db, doctor.id)), project, slides,
+            reference_images=await _load_reference_images(project),
+        )
+        layout = await store_backgrounds(db, project, rendered, len(slides))
+    else:
+        # No photos: the brand gradient, or (a designed template) the template's own look.
+        layout = []
+        prefs = await db.scalar(select(DoctorSettings).where(DoctorSettings.doctor_id == doctor.id))
+        design = StudioDesign.model_validate(project.design) if project.design else default_design(project, prefs)
+        if body.mode == "template":
+            if project.template_layout is None:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This carousel wasn't made in a template.")
+            design.background = TemplateBackground()
+        else:
+            design.background = brand_background(prefs.brand_preferences)
+        project.design = design.model_dump()
+
+    # New lists and dicts, not in-place edits, so the JSON columns register the change.
+    carousel.content = carousel_content(carousel.content, with_backgrounds(slides, layout))
+    for variant in project.language_variants:
+        variant.slides = with_backgrounds(variant.slides or [], layout)
+    stale = prune_generated_backgrounds(project)
+    if project.status in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
+        project.status = ProjectStatus.IN_REVIEW
+        project.reviewed = False
+    await db.commit()
+    await _delete_stored(stale)
+    return await _project_out(db, doctor.id, project.id)
+
+
+@router.patch("/{project_id}/assets/{asset_key}", response_model=ProjectOut)
+async def update_asset_content(
+    asset_key: AssetKey, project_id: int, body: AssetContentUpdate, doctor: CurrentDoctor, db: DbSession
+) -> ProjectOut:
+    """Manual edit - the doctor overwrites this asset's content directly (moved a caption
+    word, dragged carousel text, picked a new slide background, deleted a slide). No AI
+    call, no credit spend - contrast with /regenerate above, which always calls the
+    content/image providers again."""
+    project = await _get_owned_project(db, doctor.id, project_id)
+    result = await db.execute(
+        select(ContentAsset).where(ContentAsset.project_id == project.id, ContentAsset.key == asset_key)
+    )
+    asset = result.scalar_one_or_none()
+    if asset is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found on this project")
+
+    if asset_key == AssetKey.CAROUSEL and isinstance(body.content.get("slides"), list):
+        # The saved pictures are the server's to keep: whatever the client sent is ignored.
+        rest = {k: v for k, v in body.content.items() if k != "saved_backgrounds"}
+        asset.content = {**rest, **carousel_content(asset.content, body.content["slides"])}
+    else:
+        asset.content = body.content
+
+    if project.status in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
+        project.status = ProjectStatus.IN_REVIEW
+        project.reviewed = False
+
+    await db.commit()
+    return await _project_out(db, doctor.id, project.id)
+
+
+def _ensure_reference_images_editable(project: ContentProject) -> None:
+    if project.strategy_approved:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Reference images can only be changed before assets are generated",
+        )
+
+
+@router.post("/{project_id}/reference-images", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
+async def upload_reference_image(
+    project_id: int, doctor: CurrentDoctor, db: DbSession, file: UploadFile = File(...)
+) -> ProjectOut:
+    """Attach one reference image (scan, chart, clinic photo) from Create. Upload after
+    creating the project and before approving the strategy - they're sent to the content
+    model when assets are generated."""
+    project = await _get_owned_project(db, doctor.id, project_id)
+    _ensure_reference_images_editable(project)
+    if len(project.reference_images) >= MAX_REFERENCE_IMAGES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"A project can have at most {MAX_REFERENCE_IMAGES} reference images",
+        )
+
+    stored = await store_uploaded_image(
+        file, f"reference-images/{doctor.id}/{project.id}", MAX_REFERENCE_IMAGE_BYTES, "3.75MB"
+    )
+    project.reference_images.append(
+        ProjectReferenceImage(
+            doctor_id=doctor.id,
+            storage_key=stored.key,
+            content_type=stored.content_type,
+            size_bytes=stored.size_bytes,
+            original_filename=file.filename,
+        )
+    )
+    await db.commit()
+    return await _project_out(db, doctor.id, project.id)
+
+
+@router.delete("/{project_id}/reference-images/{image_id}", response_model=ProjectOut)
+async def delete_reference_image(project_id: int, image_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    project = await _get_owned_project(db, doctor.id, project_id)
+    _ensure_reference_images_editable(project)
+    image = next((i for i in project.reference_images if i.id == image_id), None)
+    if image is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reference image not found on this project")
+
+    storage_key = image.storage_key
+    project.reference_images.remove(image)
+    await db.commit()
+    await delete_stored_image(storage_key)
     return await _project_out(db, doctor.id, project.id)
 
 

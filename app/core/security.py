@@ -17,18 +17,36 @@ def verify_password(plain_password: str, hashed_password: str) -> bool:
     return pwd_context.verify(plain_password, hashed_password)
 
 
-def _create_token(subject: str, expires_delta: timedelta, token_type: Literal["access", "refresh"]) -> str:
+def _create_token(
+    subject: str,
+    expires_delta: timedelta,
+    token_type: Literal["access", "refresh"],
+    jti: str | None = None,
+    session_id: int | None = None,
+) -> str:
     now = datetime.now(timezone.utc)
     payload: dict[str, Any] = {"sub": subject, "type": token_type, "iat": now, "exp": now + expires_delta}
+    if jti is not None:
+        payload["jti"] = jti
+    if session_id is not None:
+        payload["sid"] = session_id
     return jwt.encode(payload, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
 
 
-def create_access_token(subject: str) -> str:
-    return _create_token(subject, timedelta(minutes=settings.access_token_expire_minutes), "access")
+def create_access_token(subject: str, session_id: int | None = None) -> str:
+    """`session_id` ("sid") ties the access token to its DoctorSession row, so revoking
+    a session (or logging out) rejects its access token immediately instead of only once
+    it expires and the next refresh fails."""
+    return _create_token(
+        subject, timedelta(minutes=settings.access_token_expire_minutes), "access", session_id=session_id
+    )
 
 
-def create_refresh_token(subject: str) -> str:
-    return _create_token(subject, timedelta(days=settings.refresh_token_expire_days), "refresh")
+def create_refresh_token(subject: str, jti: str) -> str:
+    """`jti` ties this token to its DoctorSession row (see auth.issue_tokens), so a
+    refresh can find and rotate the same session instead of minting a new one, and a
+    revoked session can actually be rejected."""
+    return _create_token(subject, timedelta(days=settings.refresh_token_expire_days), "refresh", jti=jti)
 
 
 def decode_token(token: str) -> dict[str, Any]:

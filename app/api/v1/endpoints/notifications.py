@@ -1,9 +1,9 @@
 from fastapi import APIRouter, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 
 from app.core.deps import CurrentDoctor, DbSession
 from app.models.notification import Notification, NotificationSettings
-from app.schemas.notification import NotificationOut, NotificationSettingsOut, NotificationSettingsUpdate
+from app.schemas.notification import NotificationOut, NotificationSettingsOut, NotificationSettingsUpdate, UnreadCountOut
 
 router = APIRouter(prefix="/notifications", tags=["notifications"])
 
@@ -14,6 +14,27 @@ async def list_notifications(doctor: CurrentDoctor, db: DbSession) -> list[Notif
         select(Notification).where(Notification.doctor_id == doctor.id).order_by(Notification.created_at.desc())
     )
     return [NotificationOut.model_validate(n) for n in result.scalars().all()]
+
+
+@router.get("/unread-count", response_model=UnreadCountOut)
+async def unread_count(doctor: CurrentDoctor, db: DbSession) -> UnreadCountOut:
+    """Cheap badge count for the bell icon, so clients don't fetch the whole list per screen."""
+    count = await db.scalar(
+        select(func.count()).select_from(Notification).where(Notification.doctor_id == doctor.id, Notification.read.is_(False))
+    )
+    return UnreadCountOut(unread=count or 0)
+
+
+@router.post("/read-all", response_model=list[NotificationOut])
+async def mark_all_read(doctor: CurrentDoctor, db: DbSession) -> list[NotificationOut]:
+    await db.execute(
+        update(Notification)
+        .where(Notification.doctor_id == doctor.id, Notification.read.is_(False))
+        .values(read=True)
+        .execution_options(synchronize_session="fetch")
+    )
+    await db.commit()
+    return await list_notifications(doctor, db)
 
 
 @router.post("/{notification_id}/read", response_model=NotificationOut)

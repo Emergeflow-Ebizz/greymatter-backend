@@ -5,6 +5,9 @@ from app.core.db import Base
 from app.models.mixins import TimestampMixin
 
 
+DEFAULT_BRAND_PREFERENCES = {"palette": "Navy / teal", "typeface": "Sora + Manrope", "watermark_position": "br"}
+
+
 class DoctorSettings(TimestampMixin, Base):
     """Preference groups shown on the Settings screens. Loosely-structured groups live in JSON;
     fields that are actually queried/enforced (theme, watermark) stay typed if ever needed."""
@@ -23,7 +26,7 @@ class DoctorSettings(TimestampMixin, Base):
 
     brand_preferences: Mapped[dict] = mapped_column(
         JSON,
-        default=lambda: {"palette": "Navy / teal", "typeface": "Sora + Manrope", "watermark_position": "br"},
+        default=lambda: dict(DEFAULT_BRAND_PREFERENCES),
     )
 
     app_preferences: Mapped[dict] = mapped_column(

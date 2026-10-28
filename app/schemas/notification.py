@@ -10,6 +10,7 @@ class NotificationOut(BaseModel):
     text: str
     action_label: str | None
     go_target: str | None
+    project_id: int | None = None
     read: bool
     created_at: datetime
 
@@ -36,3 +37,7 @@ class NotificationSettingsUpdate(BaseModel):
     notify_approval_requests: bool | None = None
     notify_usage_warnings: bool | None = None
     notify_weekly_plan_digest: bool | None = None
+
+
+class UnreadCountOut(BaseModel):
+    unread: int

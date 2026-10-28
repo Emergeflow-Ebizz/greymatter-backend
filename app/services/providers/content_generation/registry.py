@@ -9,8 +9,10 @@ from app.services.providers.content_generation.mock_provider import MockContentG
 def get_content_generation_provider() -> ContentGenerationProvider:
     if settings.content_provider == "mock":
         return MockContentGenerationProvider()
-    # Add real adapters here, e.g.:
-    # if settings.content_provider == "openai":
-    #     from app.services.providers.content_generation.openai_provider import OpenAIContentProvider
-    #     return OpenAIContentProvider(api_key=settings.openai_api_key)
+    if settings.content_provider == "anthropic":
+        from app.services.providers.content_generation.anthropic_provider import AnthropicContentProvider
+
+        if not settings.anthropic_api_key:
+            raise ValueError("ANTHROPIC_API_KEY must be set when CONTENT_PROVIDER=anthropic")
+        return AnthropicContentProvider(api_key=settings.anthropic_api_key, model=settings.anthropic_model)
     raise ValueError(f"Unknown content provider: {settings.content_provider}")

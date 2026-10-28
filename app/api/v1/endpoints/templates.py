@@ -15,7 +15,8 @@ async def list_templates(doctor: CurrentDoctor, db: DbSession) -> list[TemplateO
     plan = await get_plan_definition(db, doctor.plan_tier)
     unlocked_tiers = {PlanTier(t) for t in plan.unlocked_template_tiers.split(",")}
 
-    result = await db.execute(select(Template))
+    # Retired entries stay for the projects that used them, but aren't offered again.
+    result = await db.execute(select(Template).where(Template.active.is_(True)).order_by(Template.id))
     return [
         TemplateOut(
             id=t.id,
@@ -24,6 +25,7 @@ async def list_templates(doctor: CurrentDoctor, db: DbSession) -> list[TemplateO
             required_tier=t.required_tier,
             description=t.description,
             unlocked=t.required_tier in unlocked_tiers,
+            layout=t.layout,
         )
         for t in result.scalars().all()
     ]
