@@ -48,9 +48,15 @@ app.add_middleware(
 
 if settings.storage_provider == "local":
     # Serves whatever LocalStorageProvider writes under ./data/storage (photos, logos,
-    # generated images) back out over HTTP - not used when STORAGE_PROVIDER=s3.
-    os.makedirs("./data/storage", exist_ok=True)
-    app.mount("/static", StaticFiles(directory="./data/storage"), name="static")
+    # generated images) back out over HTTP - not used when STORAGE_PROVIDER=s3. On a
+    # read-only file system (Vercel) there is nowhere to keep them: the API still starts,
+    # and uploads fail until STORAGE_PROVIDER=s3.
+    try:
+        os.makedirs("./data/storage", exist_ok=True)
+    except OSError:
+        logger.warning("Can't create ./data/storage (read-only file system?); set STORAGE_PROVIDER=s3 for uploads")
+    else:
+        app.mount("/static", StaticFiles(directory="./data/storage"), name="static")
 
 
 @app.exception_handler(QuotaExceededError)
