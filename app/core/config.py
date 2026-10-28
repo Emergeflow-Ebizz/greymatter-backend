@@ -3,7 +3,7 @@ from functools import lru_cache
 from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.core.db_url import build_rds_database_url
+from app.core.db_url import build_rds_database_url, to_asyncpg_url
 
 _LOCAL_DEFAULT_DATABASE_URL = "postgresql+asyncpg://medscribe:medscribe@localhost:5432/medscribe"
 
@@ -118,6 +118,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _resolve_database_url(self) -> "Settings":
         if self.database_url:
+            self.database_url = to_asyncpg_url(self.database_url)
             return self
         if self.rds_host and self.rds_database and self.rds_username:
             port = int(self.rds_port) if self.rds_port else 5432
