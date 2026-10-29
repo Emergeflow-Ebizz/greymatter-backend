@@ -1,14 +1,19 @@
 import asyncio
+import os
 from pathlib import Path
 
 from app.services.providers.storage.base import StorageProvider
+
+# Vercel's file system is read-only apart from /tmp, which lasts only as long as the
+# instance serving the request: a stopgap that keeps generation working until S3 is set up.
+DEFAULT_ROOT = "/tmp/storage" if os.environ.get("VERCEL") else "./data/storage"
 
 
 class LocalStorageProvider(StorageProvider):
     """Default dev/test storage: writes to a local directory. Not persisted across
     container recreation - swap to S3 (STORAGE_PROVIDER=s3) for anything durable."""
 
-    def __init__(self, root: str = "./data/storage", public_url_base: str | None = None) -> None:
+    def __init__(self, root: str = DEFAULT_ROOT, public_url_base: str | None = None) -> None:
         self._root = Path(root).resolve()
         self._root.mkdir(parents=True, exist_ok=True)
         self._public_url_base = public_url_base.rstrip("/") if public_url_base else None

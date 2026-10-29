@@ -15,6 +15,7 @@ from app.core.exceptions import PlanUpgradeRequiredError, QuotaExceededError, We
 from app.services.providers.content_generation.anthropic_provider import AnthropicGenerationError
 from app.services.providers.image_generation.base import ImageGenerationError
 from app.services.providers.news.base import NewsProviderError
+from app.services.providers.storage.local_provider import DEFAULT_ROOT as LOCAL_STORAGE_ROOT
 from app.services.providers.translation.base import TranslationError
 from app.services.two_factor import TwoFactorError
 
@@ -47,16 +48,16 @@ app.add_middleware(
 )
 
 if settings.storage_provider == "local":
-    # Serves whatever LocalStorageProvider writes under ./data/storage (photos, logos,
-    # generated images) back out over HTTP - not used when STORAGE_PROVIDER=s3. On a
-    # read-only file system (Vercel) there is nowhere to keep them: the API still starts,
-    # and uploads fail until STORAGE_PROVIDER=s3.
+    # Serves whatever LocalStorageProvider writes (photos, logos, generated images) back
+    # out over HTTP - not used when STORAGE_PROVIDER=s3. If the directory can't be
+    # created (a read-only file system), the API still starts and uploads fail until
+    # STORAGE_PROVIDER=s3.
     try:
-        os.makedirs("./data/storage", exist_ok=True)
+        os.makedirs(LOCAL_STORAGE_ROOT, exist_ok=True)
     except OSError:
-        logger.warning("Can't create ./data/storage (read-only file system?); set STORAGE_PROVIDER=s3 for uploads")
+        logger.warning("Can't create %s (read-only file system?); set STORAGE_PROVIDER=s3 for uploads", LOCAL_STORAGE_ROOT)
     else:
-        app.mount("/static", StaticFiles(directory="./data/storage"), name="static")
+        app.mount("/static", StaticFiles(directory=LOCAL_STORAGE_ROOT), name="static")
 
 
 @app.exception_handler(QuotaExceededError)
