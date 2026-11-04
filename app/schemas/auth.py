@@ -2,7 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, EmailStr
 
-from app.schemas.doctor import DoctorProfile
+from app.schemas.doctor import DoctorProfile, ReceptionEmail, ReceptionPhone
 from app.schemas.settings import BrandColors
 
 
@@ -16,6 +16,9 @@ class RegisterRequest(BaseModel):
     phone: str | None = None
     clinic_address: str | None = None
     credential: str | None = None
+    reception_phone: ReceptionPhone = None
+    reception_email: ReceptionEmail = None
+    """The clinic reception's contact details, shown on every carousel's closing slide."""
     brand: BrandColors | None = None
     """Optional brand colours and gradient from the sign-up colour panel; saved into the new
     account's Brand preferences."""

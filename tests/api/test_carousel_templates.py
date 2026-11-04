@@ -148,7 +148,7 @@ async def test_the_library_offers_the_designs_not_retired_entries(client: AsyncC
     templates = (await client.get("/api/v1/templates", headers={"Authorization": f"Bearer {body['access_token']}"})).json()
     carousels = [t for t in templates if t["category"] == "Carousel"]
     assert [t["layout"] for t in carousels] == list(TEMPLATES)
-    assert [t["unlocked"] for t in carousels] == [True, True, False, False, False]  # a FREE doctor
+    assert [t["unlocked"] for t in carousels] == [True, True, False, False, False, False]  # a FREE doctor
 
 
 # --- Background: the template, an AI image or the brand colours -------------------------------
@@ -269,15 +269,17 @@ async def test_a_plain_carousel_has_no_pictures_to_regenerate(client: AsyncClien
 
 
 @pytest.mark.asyncio
-async def test_a_translation_keeps_the_layout_and_the_pictures(client: AsyncClient, db_session: AsyncSession):
+async def test_a_language_version_keeps_the_layout_and_the_pictures(client: AsyncClient, db_session: AsyncSession):
     headers, project_id, _ = await _project(client, db_session, "tpltrans@example.com", tier=PlanTier.PRO)
     response = await client.post(f"/api/v1/studio/projects/{project_id}/variants", json={"language": "Hindi"}, headers=headers)
     assert response.status_code == 200, response.text
     content = response.json()["content"]
     english, hindi = content["English"]["slides"], content["Hindi"]["slides"]
     assert _pictures(hindi) == _pictures(english)
+    # Written in Hindi by the content model (the mock tags its copy), in the same template.
+    assert len(hindi) == len(english)
     assert hindi[0]["template"]["title"].startswith("[Hindi] ")
-    assert hindi[0]["template"]["items"][0]["label"].startswith("[Hindi] ")
+    assert hindi[0]["template"]["items"][0]["label"].startswith("[Hindi")  # a short field, cut to its length
     assert hindi[0]["heading"] == hindi[0]["template"]["title"]
 
 
@@ -294,3 +296,26 @@ async def test_regenerating_the_carousel_stays_in_the_template(client: AsyncClie
     assert [p is not None for p in new] == [p is not None for p in old] and not set(filter(None, new)) & set(filter(None, old))
     library = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()["background_images"]
     assert {i["id"] for i in library if i["generated"]} == set(filter(None, new))  # the old pictures are cleared
+
+
+@pytest.mark.asyncio
+async def test_moved_design_elements_stay_with_the_template_slides_and_its_languages(
+    client: AsyncClient, db_session: AsyncSession,
+):
+    headers, project_id, _ = await _project(client, db_session, "tplelements@example.com", tier=PlanTier.PRO)
+    ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
+    slides = ws["content"]["English"]["slides"]
+    slides[1]["elements"] = {"accent-bar": {"dx": -20, "dy": 15, "scale": 0.5, "hidden": False, "color": "#B42318", "text": None}}
+
+    saved = await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws, slides=slides), headers=headers)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["content"]["English"]["slides"][1]["elements"] == slides[1]["elements"]
+    # The template keeps its slide count, elements or not.
+    assert (await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws, slides=slides[:-1]),
+                             headers=headers)).status_code == 400
+
+    hindi = await client.post(f"/api/v1/studio/projects/{project_id}/variants", json={"language": "Hindi"}, headers=headers)
+    assert hindi.status_code == 200, hindi.text
+    hindi_slides = hindi.json()["content"]["Hindi"]["slides"]
+    assert hindi_slides[1]["elements"] == slides[1]["elements"]
+    assert _pictures(hindi_slides) == _pictures(slides)

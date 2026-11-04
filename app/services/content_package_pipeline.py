@@ -4,8 +4,7 @@ from collections.abc import Collection, Sequence
 from app.models.enums import AssetKey, ContentType
 from app.services.carousel_generation import CarouselDraft, slides_content, template_draft
 from app.services.carousel_templates import CarouselTemplate
-from app.services.localization import generation_language, localize_assets
-from app.services.providers.common import DEFAULT_VIDEO_SECONDS, ReferenceImage
+from app.services.providers.common import DEFAULT_CAROUSEL_SLIDES, DEFAULT_VIDEO_SECONDS, ReferenceImage
 from app.services.providers.content_generation.base import ALL_ASSETS, ContentGenerationProvider
 from app.services.providers.image_generation.base import ImageGenerationProvider
 
@@ -55,6 +54,7 @@ async def generate_project_content(
     parts: Collection[AssetKey] = ALL_ASSETS,
     carousel_template: CarouselTemplate | None = None,
     video_seconds: int = DEFAULT_VIDEO_SECONDS,
+    slide_count: int = DEFAULT_CAROUSEL_SLIDES,
 ) -> tuple[dict[AssetKey, dict], CarouselDraft | None]:
     """Exactly one content-generation call for the whole project (the text and every image
     spec its assets need), then the images in parallel - never a separate text-model call
@@ -65,8 +65,9 @@ async def generate_project_content(
     file in the project's studio library and lay behind the slides."""
     parts = set(parts)
     package = await content_provider.generate_content_package(
-        topic, content_type, audience, tone, generation_language(language), reference_images=reference_images,
+        topic, content_type, audience, tone, language, reference_images=reference_images,
         background=background, parts=parts, carousel_template=carousel_template, video_seconds=video_seconds,
+        slide_count=slide_count,
     )
 
     post_specs = [package.post_image_spec] if AssetKey.POST in parts and package.post_image_spec else []
@@ -95,8 +96,7 @@ async def generate_project_content(
         AssetKey.CAPTION: lambda: {"caption": package.caption, "hashtags": package.hashtags},
         AssetKey.POST: lambda: {"urls": urls[n_generic:], "heading": package.post_heading, "body": package.post_body},
     }
-    # With TRANSLATION_PROVIDER=sarvam the package was written in English; translate it now.
-    content = await localize_assets({key: build() for key, build in content_by_key.items() if key in parts}, language)
+    content = {key: build() for key, build in content_by_key.items() if key in parts}
     draft = None
     if AssetKey.CAROUSEL in content:
         slides = content.pop(AssetKey.CAROUSEL)["slides"]

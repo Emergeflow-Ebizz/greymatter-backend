@@ -8,7 +8,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.enums import AssetKey
 from app.models.project import ContentProject, ProjectStudioImage
 from app.services.carousel_templates import CarouselTemplate, slide_image_ids
-from app.services.providers.common import CarouselSlide, ReferenceImage, RenderedImage, carousel_background_groups
+from app.services.providers.common import (
+    DEFAULT_CAROUSEL_SLIDES,
+    CarouselSlide,
+    ReferenceImage,
+    RenderedImage,
+    carousel_background_groups,
+)
 from app.services.providers.content_generation.base import ContentGenerationProvider
 from app.services.providers.image_generation.base import ImageGenerationProvider
 from app.services.providers.storage.registry import get_storage_provider
@@ -44,6 +50,7 @@ async def build_carousel_draft(
     language: str = "English",
     background: str = "",
     template: CarouselTemplate | None = None,
+    slide_count: int = DEFAULT_CAROUSEL_SLIDES,
 ) -> CarouselDraft:
     """One text-model call for the slide copy and the background panorama specs, then one
     parallel image-provider call for the panoramas - never a text-model round trip per slide.
@@ -54,7 +61,8 @@ async def build_carousel_draft(
         )
         return template_draft(template, made.slides, await image_provider.render_images(made.image_specs) if made.image_specs else [])
     carousel = await content_provider.generate_carousel_content(
-        topic, content_type, audience, tone, reference_images=reference_images, language=language, background=background
+        topic, content_type, audience, tone, slide_count=slide_count, reference_images=reference_images, language=language,
+        background=background,
     )
     rendered = await image_provider.render_images(carousel.image_specs) if carousel.image_specs else []
     return CarouselDraft(slides=slides_content(carousel.slides), backgrounds=rendered)

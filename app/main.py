@@ -16,7 +16,6 @@ from app.services.providers.content_generation.anthropic_provider import Anthrop
 from app.services.providers.image_generation.base import ImageGenerationError
 from app.services.providers.news.base import NewsProviderError
 from app.services.providers.storage.local_provider import DEFAULT_ROOT as LOCAL_STORAGE_ROOT
-from app.services.providers.translation.base import TranslationError
 from app.services.two_factor import TwoFactorError
 
 logger = logging.getLogger("app")
@@ -89,10 +88,9 @@ async def web_only_handler(request: Request, exc: WebOnlyFeatureError) -> JSONRe
     )
 
 
-@app.exception_handler(TranslationError)
 @app.exception_handler(NewsProviderError)
 async def upstream_provider_handler(request: Request, exc: Exception) -> JSONResponse:
-    # A real provider (Sarvam, Claude web search) failed. Nothing was committed, so no
+    # A real provider (Claude web search, GNews) failed. Nothing was committed, so no
     # credits were spent; the message never contains a key.
     return JSONResponse(status_code=502, content={"detail": str(exc)})
 

@@ -1,3 +1,4 @@
+from app.models.approval import ApprovalItem, ApprovalRequest
 from app.models.doctor import Doctor, DoctorSession, LoginChallenge, SignupChallenge
 from app.models.notification import Notification, NotificationSettings
 from app.models.plan import PlanDefinition
@@ -15,6 +16,8 @@ from app.models.usage import UsageLedgerEntry, UsageQuota
 from app.models.weekly_plan import WeeklyPlan, WeeklyPlanDay
 
 __all__ = [
+    "ApprovalItem",
+    "ApprovalRequest",
     "Doctor",
     "DoctorSession",
     "LoginChallenge",

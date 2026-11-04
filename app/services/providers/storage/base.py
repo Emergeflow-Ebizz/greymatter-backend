@@ -23,3 +23,8 @@ class StorageProvider(ABC):
         Synchronous and deliberately cheap (no real network call - a presigned S3 URL is
         pure local request-signing) so it can be called from places that can't await,
         e.g. a Pydantic validator when serializing a DoctorProfile."""
+
+    def display_url_for(self, url: str) -> str:
+        """A URL saved in content (what `upload` returned) as one a client can load now.
+        Providers whose saved URLs need signing to be read override this."""
+        return url

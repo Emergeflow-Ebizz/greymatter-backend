@@ -116,3 +116,21 @@ async def test_a_trend_is_only_its_doctors_to_add(client: AsyncClient, db_sessio
 async def test_trending_needs_a_signed_in_doctor(client: AsyncClient, news: _News):
     assert (await client.get("/api/v1/trending")).status_code == 401
     assert news.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_hottest_topic_is_flagged_and_a_planned_one_is_selected(client: AsyncClient, db_session, news: _News):
+    await seed_plan_definitions(db_session)
+    headers = await _doctor(client, "hot@example.com")
+
+    topics = await _trends(client, headers)
+    assert [t["rank"] for t in topics] == list(range(len(topics)))
+    assert [t["hot"] for t in topics] == [True] + [False] * (len(topics) - 1)
+    assert not any(t["selected"] for t in topics)
+
+    # Planning a topic's series (it may run into next week) marks it selected; only that one.
+    planned = await client.post(f"/api/v1/weekly-plan/trending/{topics[2]['id']}", headers=headers)
+    assert planned.status_code == 200, planned.text
+    after = await _trends(client, headers)
+    assert [t["selected"] for t in after] == [t["id"] == topics[2]["id"] for t in topics]
+    assert after[0]["hot"] and after[0]["id"] == topics[0]["id"]

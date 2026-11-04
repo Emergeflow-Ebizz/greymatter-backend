@@ -15,6 +15,7 @@ from app.models.enums import (
     ProjectStatus,
     SpendAction,
 )
+from app.models.doctor import Doctor
 from app.models.project import ContentAsset, ContentProject, ProjectReferenceImage
 from app.models.settings import DoctorSettings
 from app.models.template import Template
@@ -27,6 +28,7 @@ from app.schemas.project import (
     ExportRequest,
     MarkReviewedRequest,
     ProjectCreate,
+    ProjectDraftSave,
     IdeaRefinedOut,
     IdeaRefineRequest,
     ProjectIdeasOut,
@@ -35,8 +37,18 @@ from app.schemas.project import (
     ProjectOut,
     ProjectUpdate,
 )
+from app.services.approvals import reopen_review, void_pending
+from app.services.caption_keywords import keywords_line, location_keywords
+from app.services.content_language import remember_language
 from app.services.image_uploads import delete_stored_image, store_uploaded_image
-from app.services.providers.common import DEFAULT_VIDEO_SECONDS, ContentIdea, ReferenceImage, generation_background
+from app.services.providers.common import (
+    DEFAULT_CAROUSEL_SLIDES,
+    DEFAULT_VIDEO_SECONDS,
+    ContentIdea,
+    ReferenceImage,
+    doctor_brief,
+    generation_background,
+)
 from app.services.providers.content_generation.base import ContentGenerationProvider
 from app.services.providers.content_generation.registry import get_content_generation_provider
 from app.services.providers.image_generation.base import ImageGenerationProvider
@@ -53,7 +65,6 @@ from app.services.carousel_generation import (
     with_backgrounds,
 )
 from app.services.content_package_pipeline import assets_for_types, content_types_label, generate_project_content
-from app.services.localization import generation_language, localize_asset, localize_text
 from app.services.providers.social_publish.registry import get_social_publish_provider
 from app.services.providers.storage.registry import get_storage_provider
 from app.services.carousel_templates import get_template
@@ -78,6 +89,7 @@ MAX_REFERENCE_IMAGE_BYTES = int(3.75 * 1024 * 1024)
 
 # New backgrounds behind unchanged slide text: a small text call plus one image batch.
 BACKGROUND_REGENERATION_CREDITS = 2
+APPROVAL_CREDITS = 3
 # Namespace for the per-project advisory lock held while its content is generated.
 _GENERATION_LOCK = 7303
 
@@ -153,8 +165,10 @@ async def suggest_project_ideas(body: ProjectIdeasRequest, doctor: CurrentDoctor
     ideas = await get_content_generation_provider().generate_content_ideas(
         body.topic.strip(), content_types_label(body.content_types), body.audience, body.tone, language=body.language.value,
         count=IDEA_COUNT, details=body.details, previous=body.previous,
-        background=generation_background(article=_day_background(day)),
+        background=generation_background(article=_day_background(day), doctor=_doctor_brief(doctor)),
     )
+    await remember_language(db, doctor.id, body.language)  # the next create page starts on it
+    await db.commit()
     return ProjectIdeasOut(ideas=[ContentIdeaOut(title=i.title, hook=i.hook, plan=i.plan) for i in ideas])
 
 
@@ -167,24 +181,86 @@ async def refine_project_idea(body: IdeaRefineRequest, doctor: CurrentDoctor, db
     refined = await get_content_generation_provider().refine_content_idea(
         body.topic.strip(), content_types_label(body.content_types), body.audience, body.tone,
         ContentIdea(title=body.idea.title, hook=body.idea.hook, plan=body.idea.plan), body.details.strip(),
-        language=body.language.value, background=generation_background(article=_day_background(day)),
+        language=body.language.value,
+        background=generation_background(article=_day_background(day), doctor=_doctor_brief(doctor)),
     )
     return IdeaRefinedOut(idea=ContentIdeaOut(title=refined.title, hook=refined.hook, plan=refined.plan))
 
 
+def _draft_name(topic: str) -> str:
+    topic = " ".join(topic.split())
+    return (topic[:77] + "...") if len(topic) > 80 else (topic or "Untitled draft")
+
+
+def _apply_draft(project: ContentProject, body: ProjectDraftSave) -> None:
+    types = list(dict.fromkeys(body.content_types)) or [ContentType.CAROUSEL]
+    project.name = _draft_name(body.topic)
+    project.topic = body.topic.strip()[:500]
+    project.content_type = types[0] if len(types) == 1 else ContentType.ALL
+    project.chosen_content_types = [t.value for t in types] if len(types) > 1 else None
+    project.language, project.audience, project.tone = body.language, body.audience, body.tone
+    project.draft_state = {"step": body.step, **body.state}
+
+
+async def _get_owned_draft(db: DbSession, doctor_id: int, project_id: int) -> ContentProject:
+    project = await db.scalar(
+        select(ContentProject).where(ContentProject.id == project_id, ContentProject.doctor_id == doctor_id)
+    )
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Draft not found")
+    if project.draft_state is None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This project has already been created.")
+    return project
+
+
+@router.post("/drafts", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
+async def save_new_draft(body: ProjectDraftSave, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    """Starts saving the create page as the doctor fills it in: a Draft project holding the
+    page as they left it (see ContentProject.draft_state). Free; nothing is generated."""
+    project = ContentProject(doctor_id=doctor.id, status=ProjectStatus.DRAFT)
+    _apply_draft(project, body)
+    db.add(project)
+    await db.commit()
+    return await _project_out(db, doctor.id, project.id)
+
+
+@router.put("/drafts/{project_id}", response_model=ProjectOut)
+async def save_draft(project_id: int, body: ProjectDraftSave, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    """Saves the create page again (the latest state replaces the last). 409 once the
+    project has been made from it."""
+    project = await _get_owned_draft(db, doctor.id, project_id)
+    _apply_draft(project, body)
+    await db.commit()
+    return await _project_out(db, doctor.id, project.id)
+
+
+async def _slide_count(db: DbSession, body: ProjectCreate) -> int | None:
+    """The plain carousel's slide count as chosen (else the default); None without a carousel
+    or in a designed template, which has its own four slides."""
+    if AssetKey.CAROUSEL not in assets_for_types(body.content_types):
+        return None
+    if body.template_id is not None:
+        template = await db.get(Template, body.template_id)
+        if template is not None and template.layout:
+            return None
+    return body.slide_count or DEFAULT_CAROUSEL_SLIDES
+
+
 @router.post("", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
 async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    """Makes the project. With `draft_id`, the draft saved from the create page becomes it."""
+    draft = await _get_owned_draft(db, doctor.id, body.draft_id) if body.draft_id is not None else None
     day = await _check_choices(db, doctor, body)
     if body.idea is not None:
         strategy_text = _strategy_from_idea(body.idea)
     else:
         strategy_text = await get_content_generation_provider().generate_strategy(
             body.topic, content_types_label(body.content_types), body.audience, body.tone,
-            background=generation_background(article=_day_background(day)),
+            background=generation_background(article=_day_background(day), doctor=_doctor_brief(doctor)),
+            language=body.language.value,
         )
 
-    project = ContentProject(
-        doctor_id=doctor.id,
+    fields = dict(
         name=body.name,
         topic=body.topic,
         content_type=body.content_type,
@@ -193,15 +269,24 @@ async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSessi
         audience=body.audience,
         tone=body.tone,
         video_seconds=body.video_seconds if AssetKey.SCRIPT in assets_for_types(body.content_types) else None,
+        slide_count=await _slide_count(db, body),
         template_id=body.template_id,
         weekly_plan_day_id=body.weekly_plan_day_id,
         strategy_text=strategy_text,
     )
-    db.add(project)
+    if draft is None:
+        project = ContentProject(doctor_id=doctor.id, **fields)
+        db.add(project)
+    else:
+        project = draft
+        for field, value in fields.items():
+            setattr(project, field, value)
+        project.draft_state = None
     await db.flush()
 
     if day is not None:
         day.project_id = project.id
+    await remember_language(db, doctor.id, body.language)
 
     await db.commit()
     return await _project_out(db, doctor.id, project.id)
@@ -294,6 +379,7 @@ async def regenerate_all_assets(project_id: int, doctor: CurrentDoctor, db: DbSe
 
     for asset in project.assets:
         asset.status = AssetStatus.GENERATING
+    await reopen_review(db, project)
     await db.flush()
     stale = await _generate_all_assets(db, project)
     project.status = ProjectStatus.IN_REVIEW
@@ -333,6 +419,7 @@ async def _generate_all_assets(db: DbSession, project: ContentProject) -> list[s
         parts={asset.key for asset in project.assets} or set(assets_for_types(project.content_types)),
         carousel_template=get_template(project.template_layout),
         video_seconds=project.video_seconds or DEFAULT_VIDEO_SECONDS,
+        slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
     )
 
     if AssetKey.CAPTION in content_by_key:
@@ -360,35 +447,80 @@ def _day_background(day: WeeklyPlanDay | None) -> str:
     return text + (f" ({day.source_name})" if day.source_name else "")
 
 
+def _doctor_brief(doctor: Doctor | None) -> str:
+    """The doctor's practice, clinic area and patients, for the content model."""
+    if doctor is None:
+        return ""
+    return doctor_brief(
+        doctor.specialization, doctor.sub_speciality, doctor.credential, doctor.clinic_name, doctor.clinic_address,
+        doctor.patient_mix,
+    )
+
+
 async def _project_background(db: DbSession, project: ContentProject) -> str:
-    """What every asset is generated from besides the topic: the strategy the doctor
-    approved and, for a weekly-plan topic, its news article."""
+    """What every asset is generated from besides the topic: the doctor it goes out under,
+    the strategy the doctor approved and, for a weekly-plan topic, its news article."""
     article = ""
     if project.weekly_plan_day_id is not None:
         day = await db.get(WeeklyPlanDay, project.weekly_plan_day_id)
         # A day regenerated or replaced since holds a different idea (project_id cleared).
         article = _day_background(day) if day is not None and day.project_id == project.id else ""
-    return generation_background(article=article, plan=project.strategy_text or "")
+    return generation_background(
+        article=article, plan=project.strategy_text or "", doctor=_doctor_brief(await db.get(Doctor, project.doctor_id)),
+    )
 
 
-async def _caption_footer(db: DbSession, project: ContentProject, language: str | None = None) -> str:
-    """The lines Content preferences say every caption carries: the doctor's disclaimer,
-    and - with "Always append citations" on - the real source article when the project was
-    started from a weekly-plan day that still holds it. Nothing is invented: no source,
-    no citation line. The disclaimer is translated into the caption's language (`language`,
-    else the project's) like the caption itself; the source line names the article as published."""
+async def source_line(db: DbSession, project: ContentProject) -> str | None:
+    """"Source: <publisher> - <url>" for a project started from a weekly-plan day that still
+    holds its real news article; None otherwise. Nothing is invented: no article, no line."""
+    if project.weekly_plan_day_id is None:
+        return None
+    day = await db.get(WeeklyPlanDay, project.weekly_plan_day_id)
+    # A day regenerated or replaced since holds a different idea (project_id cleared).
+    if day is None or day.project_id != project.id or not day.source_name or day.source_name == "Trending":
+        return None
+    return f"Source: {day.source_name}" + (f" - {day.source_url}" if day.source_url else "")
+
+
+async def _caption_footer(
+    db: DbSession, project: ContentProject, language: str | None = None, keywords: list[str] | None = None
+) -> str:
+    """What every caption carries after its words: the doctor's location keywords (always
+    English, for Instagram search), then the lines Content preferences ask for - the real
+    source article with "Always append citations" on (source_line), and the doctor's
+    disclaimer. The stock disclaimer is given in the caption's language (`language`, else
+    the project's); one the doctor wrote stays in their own words. `keywords` are the
+    doctor's own, in place of the ones from their profile."""
     prefs = await db.scalar(select(DoctorSettings).where(DoctorSettings.doctor_id == project.doctor_id))
+    doctor = await db.get(Doctor, project.doctor_id)
+    if keywords is None:
+        keywords = location_keywords(doctor.specialization, doctor.clinic_name, doctor.clinic_address) if doctor else []
+    keywords = keywords_line(keywords)
     if prefs is None:
-        return ""
+        return keywords
     lines = []
-    if prefs.always_append_citations and project.weekly_plan_day_id is not None:
-        day = await db.get(WeeklyPlanDay, project.weekly_plan_day_id)
-        # A day regenerated or replaced since holds a different idea (project_id cleared).
-        if day is not None and day.project_id == project.id and day.source_name and day.source_name != "Trending":
-            lines.append(f"Source: {day.source_name}" + (f" - {day.source_url}" if day.source_url else ""))
+    if prefs.always_append_citations:
+        line = await source_line(db, project)
+        if line:
+            lines.append(line)
     if prefs.disclaimer_text and prefs.disclaimer_text.strip():
-        lines.append(await localize_text(prefs.disclaimer_text.strip(), language or project.language.value))
-    return "\n".join(lines)
+        lines.append(_disclaimer(prefs.disclaimer_text.strip(), language or project.language.value))
+    return "\n\n".join(part for part in (keywords, "\n".join(lines)) if part)
+
+
+# The stock disclaimer (DoctorSettings' default) in each language. Static copy, so a Hindi
+# or Marathi caption never ends in English; nothing is machine-translated at run time.
+_STOCK_DISCLAIMER = "Educational only"
+_STOCK_DISCLAIMER_BY_LANGUAGE = {
+    Language.HINDI.value: "केवल शैक्षिक जानकारी के लिए",
+    Language.MARATHI.value: "केवळ शैक्षणिक माहितीसाठी",
+}
+
+
+def _disclaimer(text: str, language: str) -> str:
+    if text.lower() == _STOCK_DISCLAIMER.lower():
+        return _STOCK_DISCLAIMER_BY_LANGUAGE.get(language, text)
+    return text
 
 
 def _with_footer(caption_content: dict, footer: str) -> dict:
@@ -420,16 +552,14 @@ async def _fill_asset(
 ) -> None:
     # Reference images only steer visuals, so only the image-bearing assets read them back.
     references = await _load_reference_images(project) if asset.key in _VISUAL_ASSET_KEYS else []
-    language = generation_language(project.language.value)
+    language = project.language.value
 
     if asset.key == AssetKey.CAROUSEL:
         draft = await build_carousel_draft(
             content_provider, image_provider, project.topic, content_types_label(project.content_types), project.audience, project.tone,
             reference_images=references, language=language, background=background,
-            template=get_template(project.template_layout),
+            template=get_template(project.template_layout), slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
         )
-        # With TRANSLATION_PROVIDER=sarvam the slides came back in English: translate them.
-        draft.slides = (await localize_asset(AssetKey.CAROUSEL, {"slides": draft.slides}, project.language.value))["slides"]
         asset.content = await attach_backgrounds(db, project, draft)
         asset.status = AssetStatus.READY
         return
@@ -463,9 +593,6 @@ async def _fill_asset(
         asset.content = await content_provider.generate_caption(
             project.topic, language, background=background, audience=project.audience, tone=project.tone
         )
-    # With TRANSLATION_PROVIDER=sarvam, text came back in English: translate it (a no-op otherwise).
-    if asset.content is not None and asset.key != AssetKey.IMAGES:
-        asset.content = await localize_asset(asset.key, asset.content, project.language.value)
     asset.status = AssetStatus.READY
 
 
@@ -502,9 +629,7 @@ async def regenerate_asset(asset_key: AssetKey, project_id: int, doctor: Current
     if asset_key == AssetKey.CAPTION:
         asset.content = _with_footer(asset.content, await _caption_footer(db, project))
 
-    if project.status in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
-        project.status = ProjectStatus.IN_REVIEW
-        project.reviewed = False
+    await reopen_review(db, project)
 
     await db.commit()
     await _delete_stored(stale)
@@ -564,9 +689,7 @@ async def set_carousel_background(
     for variant in project.language_variants:
         variant.slides = with_backgrounds(variant.slides or [], layout)
     stale = prune_generated_backgrounds(project)
-    if project.status in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
-        project.status = ProjectStatus.IN_REVIEW
-        project.reviewed = False
+    await reopen_review(db, project)
     await db.commit()
     await _delete_stored(stale)
     return await _project_out(db, doctor.id, project.id)
@@ -595,9 +718,7 @@ async def update_asset_content(
     else:
         asset.content = body.content
 
-    if project.status in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
-        project.status = ProjectStatus.IN_REVIEW
-        project.reviewed = False
+    await reopen_review(db, project)
 
     await db.commit()
     return await _project_out(db, doctor.id, project.id)
@@ -665,20 +786,30 @@ async def mark_reviewed(project_id: int, body: MarkReviewedRequest, doctor: Curr
     return await _project_out(db, doctor.id, project.id)
 
 
-@router.post("/{project_id}/approve", response_model=ProjectOut)
-async def approve_content(project_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
-    project = await _get_owned_project(db, doctor.id, project_id)
+async def approve_project(db: DbSession, doctor: Doctor, project: ContentProject) -> None:
+    """The approval itself, in the app or from the doctor's approval email: needs a confirmed
+    review and every asset ready, and costs APPROVAL_CREDITS. Approving in the app (also from
+    Awaiting Approval) withdraws any email still asking for it. The caller commits."""
     if not project.reviewed:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Confirm review before approving")
     if any(a.status != AssetStatus.READY for a in project.assets):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="All assets must be ready before approving")
 
     try:
-        await spend(db, doctor, SpendAction.CONTENT_APPROVAL, credits=3, reference=f"project:{project_id}")
+        await spend(db, doctor, SpendAction.CONTENT_APPROVAL, credits=APPROVAL_CREDITS, reference=f"project:{project.id}")
     except (QuotaExceededError, PlanUpgradeRequiredError) as exc:
         raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.message) from exc
 
+    await void_pending(db, [project.id])
     project.status = ProjectStatus.APPROVED
+
+
+@router.post("/{project_id}/approve", response_model=ProjectOut)
+async def approve_content(project_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    """Approve in the app: also the doctor's "Skip, I'm the doctor" path for a project
+    that is Awaiting Approval by email."""
+    project = await _get_owned_project(db, doctor.id, project_id)
+    await approve_project(db, doctor, project)
     await db.commit()
     return await _project_out(db, doctor.id, project.id)
 

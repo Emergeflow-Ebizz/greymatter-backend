@@ -29,6 +29,9 @@ class ContentProject(TimestampMixin, Base):
     audience: Mapped[str] = mapped_column(String(255), default="Patients (general)")
     tone: Mapped[str] = mapped_column(String(100), default="Educational")
     video_seconds: Mapped[int | None] = mapped_column(Integer)
+    slide_count: Mapped[int | None] = mapped_column(Integer)
+    """How many slides the plain carousel is written with, as the doctor chose on the create
+    page (the closing contact slide isn't counted); None means DEFAULT_CAROUSEL_SLIDES."""
     """How long the video script runs, as the doctor chose on the create page; None (no
     video script, or a project from before the choice) means DEFAULT_VIDEO_SECONDS."""
     status: Mapped[ProjectStatus] = mapped_column(Enum(ProjectStatus, name="project_status"), default=ProjectStatus.DRAFT)
@@ -36,6 +39,17 @@ class ContentProject(TimestampMixin, Base):
     strategy_text: Mapped[str | None] = mapped_column(Text)
     strategy_approved: Mapped[bool] = mapped_column(Boolean, default=False)
     reviewed: Mapped[bool] = mapped_column(Boolean, default=False)
+    approval_comment: Mapped[str | None] = mapped_column(Text)
+    """What the doctor asked to change when they sent the email approval back (cleared when
+    the project is sent for approval again)."""
+    approval_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When the project was last sent to the doctor for approval by email."""
+    approval_sent_to: Mapped[str | None] = mapped_column(String(255))
+    """The address that approval email went to."""
+    draft_state: Mapped[dict | None] = mapped_column(JSON)
+    """While the doctor is still on the create page: the step they reached ("details" or
+    "ideas") and the page as they left it (their choices, the ideas shown, the one picked),
+    so the project can be reopened there. Null once an idea is picked and the project is made."""
     design: Mapped[dict | None] = mapped_column(JSON)
     """Content Studio look, shared by every language: background, text colour, typeface and
     size, photo/logo corners (app/schemas/studio.py StudioDesign). Null = template default."""
@@ -100,7 +114,7 @@ class ProjectReferenceImage(Base):
 
 
 class ProjectLanguageVariant(TimestampMixin, Base):
-    """A translated copy of a project's carousel and caption (Content Studio "Language
+    """A project's carousel and caption in another language (Content Studio "Language
     variants"). The project's own language lives in its assets; each other language the
     doctor generates gets one row here, edited independently. Design is shared."""
 

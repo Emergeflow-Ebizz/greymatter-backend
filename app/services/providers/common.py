@@ -13,12 +13,22 @@ DEFAULT_NEGATIVE_PROMPT = (
 )
 
 ScriptLength = Literal["reel", "video"]
-"""A reel runs about 30 seconds; a video script is the longer explainer, as long as the
+"""A reel runs at most REEL_SECONDS; a video script is the longer explainer, as long as the
 doctor chose (DEFAULT_VIDEO_SECONDS when they didn't)."""
+
+REEL_SECONDS = 60
+"""A reel's longest run: one minute. Its beats are fitted to end here."""
+REEL_WORDS, REEL_MAX_WORDS = 130, 140
+"""About this many spoken words fill a reel, and never more than the second number."""
 
 DEFAULT_VIDEO_SECONDS = 90
 MIN_VIDEO_SECONDS = 30
 MAX_VIDEO_SECONDS = 300
+# A carousel's slides, as the doctor chooses on the create page; the closing contact slide
+# is added on top and isn't counted. A designed template always has its own four.
+DEFAULT_CAROUSEL_SLIDES = 4
+MIN_CAROUSEL_SLIDES = 2
+MAX_CAROUSEL_SLIDES = 10
 _WORDS_PER_SECOND = 2.2  # about 130 spoken words a minute, the pace of a doctor explaining
 
 
@@ -148,11 +158,52 @@ class ContentIdea:
     plan: str
 
 
-def generation_background(article: str = "", plan: str = "") -> str:
-    """The `background` passed to the content provider: the plan the doctor approved and
-    the news article a weekly-plan topic came from, each labelled so the model knows how to
-    use it. Empty when there is neither."""
+def clinic_locality(address: str | None) -> str:
+    """The area and city from a clinic address ("12 MG Road, Kothrud, Pune 411038" ->
+    "Kothrud, Pune"): the street line, PIN codes and the country are left out."""
+    parts = [re.sub(r"\b\d{3}\s?\d{3}\b", "", p).strip(" .-") for p in re.split(r"[,\n]", address or "")]
+    parts = [p for p in parts if p and p.lower() != "india" and not p.isdigit()]
+    if len(parts) > 2:
+        parts = parts[1:]  # the street line
+    return ", ".join(parts[-3:])
+
+
+def doctor_brief(
+    specialization: str | None = None,
+    sub_speciality: str | None = None,
+    credential: str | None = None,
+    clinic_name: str | None = None,
+    clinic_address: str | None = None,
+    patient_mix: str | None = None,
+) -> str:
+    """Who the content goes out under, for generation_background: what the doctor
+    practises, where, and the patients they see. Empty when the profile says nothing."""
+    lines = []
+    practice = ", ".join(x.strip() for x in (specialization, sub_speciality) if x and x.strip())
+    if practice:
+        lines.append(f"Practice: {practice}" + (f" ({credential.strip()})" if credential and credential.strip() else ""))
+    place = clinic_locality(clinic_address)
+    if clinic_name and clinic_name.strip():
+        lines.append(f"Clinic: {clinic_name.strip()}" + (f", {place}" if place else ""))
+    elif place:
+        lines.append(f"Clinic area: {place}")
+    if patient_mix and patient_mix.strip():
+        lines.append(f"Patients they mostly see: {patient_mix.strip()}")
+    return "\n".join(lines)
+
+
+def generation_background(article: str = "", plan: str = "", doctor: str = "") -> str:
+    """The `background` passed to the content provider: the doctor it goes out under (see
+    doctor_brief), the plan the doctor approved and the news article a weekly-plan topic
+    came from, each labelled so the model knows how to use it. Empty when there is none."""
     parts = []
+    if doctor.strip():
+        parts.append(
+            "The doctor this content goes out under. Fit it to their practice, their patients and where they "
+            "live (local everyday details, the questions these patients bring), but don't name the doctor, the "
+            "clinic or its address in the copy: the app adds the doctor's own branding and contact details:\n"
+            + doctor.strip()
+        )
     if plan.strip():
         parts.append(
             "The content plan the doctor approved. Follow its angle, hook and points, in your own words:\n"
@@ -190,13 +241,15 @@ class NewsArticle:
 
 @dataclass(frozen=True)
 class WeeklyPlanAssignment:
-    """Claude's job for the weekly plan is to pick and order, not to write new topics:
-    `source_index` names which of the input NewsArticles a day uses; `label` is the only
-    generated text (a short display label for that day)."""
+    """Claude picks and orders the input NewsArticles (`source_index` names the one a day
+    uses) and writes two short texts for each day: `topic`, the medical patient-education
+    topic the article points to (never its headline), and `label`, a display label. An
+    empty topic falls back to the article's title."""
 
     day_index: int
     source_index: int
     label: str
+    topic: str = ""
 
 
 @dataclass(frozen=True)
@@ -212,7 +265,7 @@ class ContentPackage:
     caption: str = ""
     hashtags: list[str] = field(default_factory=list)
     reel_script: dict[str, Any] = field(default_factory=dict)
-    """The short (about 30 seconds) script for the Reel asset."""
+    """The short (at most REEL_SECONDS) script for the Reel asset."""
     video_script: dict[str, Any] = field(default_factory=dict)
     """The longer (about 75-90 seconds) script for the Video script asset."""
     carousel_slides: list[CarouselSlide] = field(default_factory=list)

@@ -256,3 +256,42 @@ async def test_the_week_is_prepared_once_the_password_is_right(client: AsyncClie
         right = await client.post("/api/v1/auth/login", json={"email": "week-prep@example.com", "password": "Testpass123!"})
         assert right.status_code in (200, 401), right.text  # signed in, or the emailed code asked for
         prepare.assert_called_once_with(body["doctor"]["id"])
+
+
+@pytest.mark.asyncio
+async def test_reception_contacts_are_kept_from_sign_up_and_can_be_changed(client: AsyncClient, db_session: AsyncSession):
+    body = await register_doctor(
+        client, email="reception@example.com", reception_phone="+91 98765 43210", reception_email="front.desk@clinic.in"
+    )
+    assert body["doctor"]["reception_phone"] == "+91 98765 43210"
+    assert body["doctor"]["reception_email"] == "front.desk@clinic.in"
+    doctor = (await db_session.execute(select(Doctor).where(Doctor.id == body["doctor"]["id"]))).scalar_one()
+    assert (doctor.reception_phone, doctor.reception_email) == ("+91 98765 43210", "front.desk@clinic.in")
+
+    headers = auth_headers(body["access_token"])
+    profile = (await client.get("/api/v1/users/me", headers=headers)).json()
+    assert profile["reception_email"] == "front.desk@clinic.in"
+    changed = await client.patch("/api/v1/users/me", json={"reception_phone": "020 2567 8910", "reception_email": ""},
+                                 headers=headers)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["reception_phone"] == "020 2567 8910"
+    assert changed.json()["reception_email"] is None  # a cleared field on the form
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [{"reception_email": "not-an-email"}, {"reception_phone": "123"},
+                                    {"reception_phone": "1" * 31}])
+async def test_reception_contacts_are_checked(client: AsyncClient, fields: dict):
+    response = await client.post(
+        "/api/v1/auth/register", json={"email": "badreception@example.com", "password": "Testpass123!", "name": "Dr X", **fields}
+    )
+    assert response.status_code == 422
+    body = await register_doctor(client, email="badpatch@example.com")
+    patched = await client.patch("/api/v1/users/me", json=fields, headers=auth_headers(body["access_token"]))
+    assert patched.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_an_older_sign_up_without_reception_details_still_verifies(client: AsyncClient):
+    body = await register_doctor(client, email="noreception@example.com")
+    assert body["doctor"]["reception_phone"] is None and body["doctor"]["reception_email"] is None

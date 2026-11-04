@@ -303,7 +303,7 @@ async def test_background_choice_applies_to_every_language_and_reopens_review(cl
     ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
     english, hindi = ws["content"]["English"]["slides"], ws["content"]["Hindi"]["slides"]
     assert _background_ids(hindi) == _background_ids(english)
-    assert all(s["heading"].startswith("[Hindi] ") for s in hindi)  # the translation stays
+    assert all(s["heading"].startswith("[Hindi] ") for s in hindi)  # the Hindi words stay
 
     await client.post(f"/api/v1/projects/{project_id}/carousel/background", json={"mode": "gradient"}, headers=headers)
     ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
@@ -435,7 +435,7 @@ async def test_video_script_is_longer_than_the_reel(client: AsyncClient, db_sess
     generated = (await client.post(f"/api/v1/projects/{project['id']}/strategy/approve", headers=headers)).json()
 
     reel, script = _beats(generated, "reel"), _beats(generated, "script")
-    assert len(reel) == 5 and _last_second(reel) == 30
+    assert len(reel) == 5 and _last_second(reel) == 60  # a reel runs one minute at most
     assert len(script) == 7 and _last_second(script) >= 75
     assert sum(len(b["text"].split()) for b in script) > sum(len(b["text"].split()) for b in reel)
 

@@ -27,6 +27,8 @@ class ProjectStatus(str, enum.Enum):
     DRAFT = "Draft"
     GENERATING = "Generating"
     IN_REVIEW = "In Review"
+    AWAITING_APPROVAL = "Awaiting Approval"
+    """Sent to the doctor by email for approval (app/api/v1/endpoints/approvals.py)."""
     APPROVED = "Approved"
     EXPORTED = "Exported"
 
@@ -62,3 +64,4 @@ class SpendAction(str, enum.Enum):
     ASSET_REGENERATION = "asset_regeneration"
     CONTENT_APPROVAL = "content_approval"
     TRANSLATION = "translation"
+    """A Content Studio language version (now written natively; the stored name is kept)."""

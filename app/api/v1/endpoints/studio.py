@@ -20,11 +20,13 @@ from app.api.v1.endpoints.projects import (
     _load_reference_images,
     _project_background,
     _with_footer,
+    source_line,
 )
 from app.core.config import settings
+from app.services.caption_keywords import location_keywords
 from app.core.deps import CurrentDoctor, CurrentPlatform, DbSession, require_web_client, web_only_message
 from app.models.doctor import Doctor
-from app.models.enums import AssetKey, ContentType, Language, PlanTier, ProjectStatus, SpendAction
+from app.models.enums import AssetKey, ContentType, Language, PlanTier, SpendAction
 from app.models.project import ContentAsset, ContentProject, ProjectLanguageVariant, ProjectStudioImage
 from app.models.settings import DoctorSettings
 from app.models.template import Template
@@ -34,6 +36,7 @@ from app.schemas.settings import DoctorSettingsOut
 from app.schemas.studio import (
     MAX_STUDIO_IMAGES,
     BackgroundRegenerateRequest,
+    CaptionRegenerateRequest,
     LanguageRequest,
     SlideBackgroundImage,
     StudioBackgroundsOut,
@@ -51,24 +54,25 @@ from app.schemas.studio import (
 )
 from app.services.carousel_generation import (
     carousel_content,
+    slides_content,
     prune_generated_backgrounds,
     render_carousel_backgrounds,
     store_backgrounds,
     store_picture,
 )
 from app.services.carousel_templates import get_template
+from app.services.content_package_pipeline import content_types_label
 from app.services.image_uploads import delete_stored_image, store_uploaded_image
 from app.services.providers.image_generation.registry import get_image_generation_provider
-from app.services.localization import generation_language, localize_asset, translate_variant
 from app.services.providers.content_generation.registry import get_content_generation_provider
+from app.services.approvals import reopen_review
 from app.services.brand_colours import doctor_colours, in_brand_colours
 from app.services.studio_design import default_design
-from app.services.usage_service import require_tier, spend
+from app.services.usage_service import plan_allows, require_tier, spend
 
 router = APIRouter(prefix="/studio", tags=["content-studio"])
 
-_TIER_RANK = {PlanTier.FREE: 0, PlanTier.PRO: 1, PlanTier.PREMIUM: 2}
-TRANSLATION_CREDITS = 4
+LANGUAGE_VERSION_CREDITS = 4
 CAPTION_REGENERATION_CREDITS = 4
 # One new picture for one template slide: a small text call plus one image.
 PICTURE_REGENERATION_CREDITS = 1
@@ -113,7 +117,7 @@ def _variant(project: ContentProject, language: Language) -> ProjectLanguageVari
 
 
 def _plan_allows(doctor: Doctor, tier: PlanTier) -> bool:
-    return _TIER_RANK[doctor.plan_tier] >= _TIER_RANK[tier]
+    return plan_allows(doctor, tier)
 
 
 async def _load(db: DbSession, doctor: Doctor, project_id: int) -> tuple[ContentProject, DoctorSettings]:
@@ -145,6 +149,8 @@ async def _workspace(db: DbSession, doctor: Doctor, project_id: int) -> StudioWo
         project=ProjectOut.model_validate(project),
         doctor=DoctorProfile.model_validate(doctor),
         settings=DoctorSettingsOut.model_validate(prefs),
+        source_line=await source_line(db, project),
+        keyword_suggestions=location_keywords(doctor.specialization, doctor.clinic_name, doctor.clinic_address),
         design=StudioDesign.model_validate(project.design) if project.design else default_design(project, prefs),
         content=content,
         variants=[
@@ -176,12 +182,6 @@ def _require_assets(project: ContentProject) -> StudioContent:
             detail="Approve the strategy on the project page to generate the carousel first.",
         )
     return base
-
-
-def _reopen_review(project: ContentProject) -> None:
-    if project.status in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
-        project.status = ProjectStatus.IN_REVIEW
-        project.reviewed = False
 
 
 @router.get("/projects/{project_id}", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)])
@@ -238,48 +238,75 @@ async def save_studio(project_id: int, body: StudioSaveRequest, doctor: CurrentD
         variant.slides, variant.caption = slides, caption
 
     project.design = body.design.model_dump()
-    _reopen_review(project)
+    await reopen_review(db, project)
     await db.commit()
     return await _workspace(db, doctor, project_id)
+
+
+def _variant_background(background: str, base: StudioContent, base_language: Language, language: Language) -> str:
+    """The project's background plus its carousel as the doctor has it, so the new language
+    tells the same story slide for slide, written in that language from the start."""
+    numbered = "\n".join(
+        f"{i}. {s.heading}" + (f" - {s.body}" if s.body else "") for i, s in enumerate(base.slides, start=1)
+    )
+    story = (
+        f"The carousel already made in {base_language.value}, slide by slide. Write the {language.value} version "
+        f"natively in {language.value}, as a doctor would say it to {language.value}-speaking patients (not a "
+        "word-for-word translation), keeping the same story and the same point on each slide:\n" + numbered
+    )
+    return f"{background}\n\n{story}" if background.strip() else story
 
 
 @router.post("/projects/{project_id}/variants", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)])
 async def create_language_variant(
     project_id: int, body: LanguageRequest, doctor: CurrentDoctor, db: DbSession
 ) -> StudioWorkspaceOut:
-    """Translates the project's own-language carousel and caption into another language
-    (PRO, credits). Calling it again re-translates from the current original, replacing
-    any edits made to that language."""
+    """Writes the project's carousel and caption in another language (PRO, credits): one
+    content-model call, in that language from the start, in the same template with the same
+    number of slides. Each slide keeps its background, position, style, moved elements and
+    picture from the base slide at its index; only the words are new. Calling it again
+    writes that language afresh, replacing any edits made to it."""
     project, _ = await _load(db, doctor, project_id)
     if body.language == project.language:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="That's already the project's language.")
     require_tier(doctor, PlanTier.PRO, "Multilingual output")
     base = _require_assets(project)
-    await spend(db, doctor, SpendAction.TRANSLATION, credits=TRANSLATION_CREDITS, reference=f"project:{project.id}:{body.language.value}")
-
-    translated = await translate_variant(
-        get_content_generation_provider(),
-        [
-            {"heading": s.heading, "body": s.body, **({"template": s.template.model_dump()} if s.template else {})}
-            for s in base.slides
-        ],
-        base.caption, base.hashtags, project.language.value, body.language.value,
+    await spend(
+        db, doctor, SpendAction.TRANSLATION, credits=LANGUAGE_VERSION_CREDITS, reference=f"project:{project.id}:{body.language.value}"
     )
-    # Images and text positions carry over; only the words change.
-    slides = [
-        {
-            **original.model_dump(exclude_none=True), "heading": new["heading"], "body": new["body"],
-            **({"template": new["template"]} if new.get("template") else {}),
-        }
-        for original, new in zip(base.slides, translated["slides"], strict=True)
-    ]
-    caption = {"caption": translated["caption"], "hashtags": translated["hashtags"]}
+
+    template = get_template(project.template_layout)
+    package = await get_content_generation_provider().generate_content_package(
+        project.topic, content_types_label(project.content_types), project.audience, project.tone, body.language.value,
+        slide_count=len(base.slides),
+        background=_variant_background(await _project_background(db, project), base, project.language, body.language),
+        parts={AssetKey.CAROUSEL, AssetKey.CAPTION}, carousel_template=template, pictures=False,
+    )
+    written = package.carousel_template_slides if template else slides_content(package.carousel_slides)
+    if len(written) < len(base.slides):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"The {body.language.value} version came back with {len(written)} of {len(base.slides)} slides. "
+            "Nothing was charged. Please try again.",
+        )
+    slides = []
+    for original, new in zip(base.slides, written):
+        slide = {**original.model_dump(exclude_none=True), "heading": new["heading"], "body": new["body"]}
+        if isinstance(new.get("template"), dict):
+            # The template's picture stays the one on the base slide.
+            picture = original.template.image.model_dump() if original.template and original.template.image else None
+            slide["template"] = {**new["template"], "image": picture}
+        slides.append(slide)
+    caption = _with_footer(
+        {"caption": package.caption, "hashtags": package.hashtags}, await _caption_footer(db, project, body.language.value)
+    )
 
     variant = _variant(project, body.language)
     if variant is None:
         project.language_variants.append(ProjectLanguageVariant(language=body.language, slides=slides, caption=caption))
     else:
         variant.slides, variant.caption = slides, caption
+    await reopen_review(db, project)
     await db.commit()
     return await _workspace(db, doctor, project_id)
 
@@ -288,10 +315,12 @@ async def create_language_variant(
     "/projects/{project_id}/caption/regenerate", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)]
 )
 async def regenerate_studio_caption(
-    project_id: int, body: LanguageRequest, doctor: CurrentDoctor, db: DbSession
+    project_id: int, body: CaptionRegenerateRequest, doctor: CurrentDoctor, db: DbSession
 ) -> StudioWorkspaceOut:
     """A fresh AI caption for one language (credits, like Regenerate on the project page),
-    with the doctor's disclaimer/citation footer. Hashtags are regenerated too."""
+    with the doctor's disclaimer/citation footer. Hashtags are regenerated too. With the
+    doctor's own keywords, the caption is written around them (in English, in any language)
+    and they make its keywords line."""
     project, _ = await _load(db, doctor, project_id)
     _require_assets(project)
     variant = None
@@ -306,16 +335,15 @@ async def regenerate_studio_caption(
         reference=f"project:{project.id}:caption:{body.language.value}",
     )
     caption = await get_content_generation_provider().generate_caption(
-        project.topic, generation_language(body.language.value), background=await _project_background(db, project),
-        audience=project.audience, tone=project.tone,
+        project.topic, body.language.value, background=await _project_background(db, project),
+        audience=project.audience, tone=project.tone, keywords=body.keywords or (),
     )
-    caption = await localize_asset(AssetKey.CAPTION, caption, body.language.value)
-    caption = _with_footer(caption, await _caption_footer(db, project, body.language.value))
+    caption = _with_footer(caption, await _caption_footer(db, project, body.language.value, keywords=body.keywords))
     if variant is None:
         _asset(project, AssetKey.CAPTION).content = caption
     else:
         variant.caption = caption
-    _reopen_review(project)
+    await reopen_review(db, project)
     await db.commit()
     return await _workspace(db, doctor, project_id)
 

@@ -2,12 +2,14 @@
 own description, and creating the project from the accepted idea. Mock providers only:
 nothing is really generated."""
 
+from unittest.mock import patch
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PlanTier
-from app.services.providers.common import generation_background
+from app.services.providers.common import doctor_brief, generation_background
 from tests.api.helpers import auth_headers, register_doctor, seed_plan_definitions
 from tests.api.test_generation_grounding import _Recorder, _use
 from tests.api.test_studio_editor import _set_tier
@@ -119,7 +121,7 @@ async def test_the_accepted_idea_becomes_the_strategy_behind_every_asset(client:
                         "Where hidden salt hides in home cooking, and two easy swaps.")
     # No strategy is written for it: the package is the only call, and it carries the idea.
     assert [(name, background) for name, _, background in recorder.calls] == [
-        ("package", generation_background(plan=strategy)),
+        ("package", generation_background(plan=strategy, doctor=doctor_brief("Cardiology"))),
     ]
 
 
@@ -171,3 +173,49 @@ async def test_refine_needs_an_idea_and_a_description(client: AsyncClient, db_se
     body = {**_CHOICES, "idea": {"title": "t", "hook": "h", "plan": "p"}, "details": "more detail", **change}
     response = await client.post("/api/v1/projects/ideas/refine", json=body, headers=headers)
     assert response.status_code == 422
+
+
+class _TopicRecorder(_Recorder):
+    async def generate_weekly_plan(self, articles, specialization, day_count=7, language="English"):
+        self.calls.append(("plan", language, ""))
+        return await super().generate_weekly_plan(articles, specialization, day_count, language)
+
+    async def generate_ideas(self, specialization, count, language="English"):
+        self.calls.append(("day", language, ""))
+        return await super().generate_ideas(specialization, count, language)
+
+
+@pytest.mark.asyncio
+async def test_the_language_picked_for_ideas_is_remembered_for_later_ideas(client: AsyncClient, db_session: AsyncSession):
+    body, headers = await _doctor(client, db_session, "ideaslang@example.com")
+    assert (await client.get("/api/v1/settings", headers=headers)).json()["default_language"] == "English"
+    await _set_tier(db_session, body["doctor"]["id"], PlanTier.PRO)
+
+    response = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "language": "Marathi"}, headers=headers)
+    assert response.status_code == 200, response.text
+    # The next create page starts on Marathi...
+    assert (await client.get("/api/v1/settings", headers=headers)).json()["default_language"] == "Marathi"
+
+    # ...and the weekly plan's ideas are written in it.
+    recorder = _TopicRecorder()
+    with patch("app.api.v1.endpoints.weekly_plan.get_content_generation_provider", return_value=recorder):
+        plan = (await client.get("/api/v1/weekly-plan", headers=headers)).json()
+        regenerated = await client.post(f"/api/v1/weekly-plan/days/{plan['days'][0]['id']}/regenerate", headers=headers)
+    assert regenerated.status_code == 200, regenerated.text
+    assert [(name, language) for name, language, _ in recorder.calls] == [("plan", "Marathi"), ("day", "Marathi")]
+
+    # A plan without other languages writes them in English again.
+    await _set_tier(db_session, body["doctor"]["id"], PlanTier.FREE)
+    recorder.calls.clear()
+    with patch("app.api.v1.endpoints.weekly_plan.get_content_generation_provider", return_value=recorder):
+        await client.post(f"/api/v1/weekly-plan/days/{plan['days'][1]['id']}/regenerate", headers=headers)
+    assert [(name, language) for name, language, _ in recorder.calls] == [("day", "English")]
+
+
+@pytest.mark.asyncio
+async def test_the_saved_language_can_be_set_and_needs_pro_for_others(client: AsyncClient, db_session: AsyncSession):
+    body, headers = await _doctor(client, db_session, "ideaslang2@example.com")
+    assert (await client.patch("/api/v1/settings", json={"default_language": "Hindi"}, headers=headers)).status_code == 403
+    await _set_tier(db_session, body["doctor"]["id"], PlanTier.PRO)
+    saved = await client.patch("/api/v1/settings", json={"default_language": "hindi"}, headers=headers)
+    assert saved.status_code == 200 and saved.json()["default_language"] == "Hindi"

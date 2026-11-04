@@ -59,3 +59,13 @@ class S3StorageProvider(StorageProvider):
         return self._client.generate_presigned_url(
             "get_object", Params={"Bucket": self._bucket, "Key": key}, ExpiresIn=expires_in
         )
+
+    def display_url_for(self, url: str) -> str:
+        # Generated images are saved as the plain object URL `upload` returned, which a
+        # private bucket refuses (403): sign it like any other stored key.
+        if self._public_url_base:
+            return url
+        for base in (self._url_for(""), f"https://{self._bucket}.s3.amazonaws.com/"):
+            if url.startswith(base):
+                return self.get_display_url(url[len(base):].split("?", 1)[0])
+        return url

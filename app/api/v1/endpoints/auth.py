@@ -70,7 +70,10 @@ async def _issue_tokens(
     return TokenResponse(access_token=access_token, refresh_token=refresh_token, doctor=DoctorProfile.model_validate(doctor))
 
 
-_PROFILE_FIELDS = ("name", "specialization", "sub_speciality", "clinic_name", "phone", "clinic_address", "credential")
+_PROFILE_FIELDS = (
+    "name", "specialization", "sub_speciality", "clinic_name", "phone", "clinic_address", "credential",
+    "reception_phone", "reception_email",
+)
 
 
 async def _email_taken(db: DbSession, email: str) -> bool:

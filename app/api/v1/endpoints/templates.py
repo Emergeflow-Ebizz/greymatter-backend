@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 from sqlalchemy import select
 
+from app.core.config import settings
 from app.core.deps import CurrentDoctor, DbSession
 from app.models.enums import PlanTier
 from app.models.template import Template
@@ -24,7 +25,7 @@ async def list_templates(doctor: CurrentDoctor, db: DbSession) -> list[TemplateO
             category=t.category,
             required_tier=t.required_tier,
             description=t.description,
-            unlocked=t.required_tier in unlocked_tiers,
+            unlocked=settings.beta_mode or t.required_tier in unlocked_tiers,
             layout=t.layout,
         )
         for t in result.scalars().all()

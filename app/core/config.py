@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     # feature (the Content Studio), so the message can tell them where to sign in.
     web_app_url: str = "http://localhost:3000"
 
+    # Beta testing: plans and billing are switched off. Every feature is open to every
+    # doctor, no credit or image limit applies (use is still recorded), and upgrading is
+    # refused. Both apps show "Plans & billing" as disabled. BETA_MODE=false turns plans on.
+    beta_mode: bool = True
+
     # Provider selection - swap to a real adapter by changing the value and
     # filling in the matching credentials below (see README "Plugging in real providers").
     content_provider: str = "mock"
@@ -57,9 +62,6 @@ class Settings(BaseSettings):
     storage_provider: str = "local"
     news_provider: str = "mock"
     """mock | claude (Claude's web search, uses ANTHROPIC_API_KEY) | gnews."""
-    translation_provider: str = "content"
-    """content (the content provider writes other languages itself) | sarvam (the content
-    provider writes English and Sarvam translates it; see app/services/localization.py)."""
     email_provider: str = "mock"
     """mock (logs + ./data/dev-outbox.log, sends nothing) | smtp."""
 
@@ -92,9 +94,6 @@ class Settings(BaseSettings):
     """Replicate model for IMAGE_PROVIDER=replicate. flux-1.1-pro-ultra renders about 4MP
     (sharp across a whole carousel panorama, about $0.06 an image); black-forest-labs/flux-schnell
     is the cheap, low-detail option (about $0.003, 1MP)."""
-    sarvam_api_key: str | None = None
-    sarvam_translate_model: str = "sarvam-translate:v1"
-    """sarvam-translate:v1 covers all 22 scheduled Indian languages; mayura:v1 covers 11."""
     news_max_searches: int = 5
     prepare_week_on_sign_in: bool = True
     """Build the week's plan and trending topics in the background as a doctor signs in

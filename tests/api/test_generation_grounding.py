@@ -1,5 +1,6 @@
 """What the content model is handed: the project's language on every regeneration, and as
-background the strategy the doctor approved plus the weekly-plan article behind a topic."""
+background the doctor's practice, the strategy the doctor approved plus the weekly-plan
+article behind a topic."""
 
 from unittest.mock import patch
 
@@ -8,7 +9,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PlanTier
-from app.services.providers.common import generation_background
+from app.services.providers.common import doctor_brief, generation_background
 from app.services.providers.content_generation.mock_provider import MockContentGenerationProvider
 from tests.api.helpers import auth_headers, register_doctor, seed_plan_definitions
 from tests.api.test_studio_editor import _set_tier
@@ -50,6 +51,10 @@ class _Recorder(MockContentGenerationProvider):
         return await super().generate_caption(topic, language, **kw)
 
 
+# register_doctor's default doctor: a cardiologist with nothing else on the profile.
+DOCTOR = doctor_brief("Cardiology")
+
+
 def _use(recorder: _Recorder):
     return patch("app.api.v1.endpoints.projects.get_content_generation_provider", return_value=recorder)
 
@@ -74,14 +79,14 @@ async def test_regenerating_a_hindi_projects_assets_asks_for_hindi(client: Async
             response = await client.post(f"/api/v1/projects/{project_id}/assets/{key}/regenerate", headers=headers)
             assert response.status_code == 200, response.text
 
-    # TRANSLATION_PROVIDER=content (the test default): the model writes Hindi itself.
+    # The model writes Hindi itself: nothing is translated.
     assert [(name, language) for name, language, _ in recorder.calls[1:]] == [
         ("package", "Hindi"), ("carousel", "Hindi"), ("script", "Hindi"), ("script", "Hindi"), ("caption", "Hindi"),
     ]
-    # Not from a weekly plan: no article, only the approved strategy behind every asset.
+    # Not from a weekly plan: no article, only the doctor and the approved strategy behind every asset.
     strategy = project.json()["strategy_text"]
-    assert recorder.calls[0][2] == ""
-    assert all(background == generation_background(plan=strategy) for *_, background in recorder.calls[1:])
+    assert recorder.calls[0][2] == generation_background(doctor=DOCTOR)
+    assert all(background == generation_background(plan=strategy, doctor=DOCTOR) for *_, background in recorder.calls[1:])
 
 
 @pytest.mark.asyncio
@@ -103,9 +108,9 @@ async def test_a_weekly_plan_topic_carries_its_article_into_generation(client: A
         await client.post(f"/api/v1/projects/{project_id}/assets/caption/regenerate", headers=headers)
 
     article = f"{day['source_title']}: {day['source_description']} ({day['source_name']})"
-    with_plan = generation_background(article=article, plan=project.json()["strategy_text"])
+    with_plan = generation_background(article=article, plan=project.json()["strategy_text"], doctor=DOCTOR)
     assert [(name, background) for name, _, background in recorder.calls] == [
-        ("strategy", generation_background(article=article)), ("package", with_plan), ("caption", with_plan),
+        ("strategy", generation_background(article=article, doctor=DOCTOR)), ("package", with_plan), ("caption", with_plan),
     ]
 
 
@@ -124,6 +129,6 @@ async def test_another_doctors_day_is_neither_linked_nor_used(client: AsyncClien
             headers=auth_headers(other["access_token"]),
         )
 
-    assert recorder.calls == [("strategy", None, "")]
+    assert recorder.calls == [("strategy", None, generation_background(doctor=DOCTOR))]
     plan = (await client.get("/api/v1/weekly-plan", headers=auth_headers(owner["access_token"]))).json()
     assert next(d for d in plan["days"] if d["id"] == day["id"])["project_id"] is None

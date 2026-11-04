@@ -25,12 +25,11 @@ from tests.api.helpers import fake_storage  # noqa: F401 - shared fixture, regis
 _TEST_DB_NAME = "medscribe_test"
 
 # Tests never reach a paid or outward-facing service, whatever .env selects: no Claude,
-# FLUX, Sarvam or news calls, and no real emails. A test that needs a provider patches it.
+# FLUX or news calls, and no real emails. A test that needs a provider patches it.
 _MOCK_PROVIDERS = {
     "content_provider": "mock",
     "image_provider": "mock",
     "news_provider": "mock",
-    "translation_provider": "content",
     "payment_provider": "mock",
     "social_provider": "mock",
     "email_provider": "mock",
@@ -43,6 +42,8 @@ def _mock_providers(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(settings, name, value)
     # No background work outside the test's own database session.
     monkeypatch.setattr(settings, "prepare_week_on_sign_in", False)
+    # Plans are on, so the plan rules can be tested (test_beta_mode turns the beta back on).
+    monkeypatch.setattr(settings, "beta_mode", False)
     # Generated carousel backgrounds go to in-memory storage, never the dev ./data folder.
     # (Tests that look at stored objects use the fake_storage fixture, which overrides this.)
     from tests.api.helpers import FakeStorageProvider

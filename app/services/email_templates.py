@@ -65,14 +65,6 @@ def _code_email(
     *, subject: str, preheader: str, eyebrow: str, heading: str, name: str, intro: str, code: str,
     minutes: int, details: list[tuple[str, str]], safety: str, text_lines: list[str],
 ) -> Email:
-    who = _first_name(name)
-    greeting = f"Hi {who}," if who else "Hi,"
-    logo = _logo()
-    mark = (
-        f'<img src="cid:{LOGO_CID}" width="40" height="36" alt="" '
-        'style="display:block;width:40px;height:36px;border:0;outline:none;" />'
-        if logo else ""
-    )
     detail_rows = "".join(
         f'<tr><td style="padding:3px 0;font:500 13px/1.5 {_BODY_FONT};color:{_MUTED};width:110px;">{escape(label)}</td>'
         f'<td style="padding:3px 0;font:600 13px/1.5 {_BODY_FONT};color:{_INK};">{escape(value)}</td></tr>'
@@ -82,6 +74,37 @@ def _code_email(
         f'<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" '
         f'style="margin:22px 0 0;border-top:1px solid {_LINE};padding-top:14px;">{detail_rows}</table>'
         if details else ""
+    )
+    body = f"""<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:22px 0 0;">
+          <tr><td align="center" style="background:{_ACCENT_TINT};border:1px solid {_ACCENT_LINE};border-radius:14px;padding:22px 12px;">
+            <div style="font:700 36px/1 {_CODE_FONT};letter-spacing:0.32em;padding-left:0.32em;color:{_INK};">{escape(code)}</div>
+            <div style="margin-top:10px;font:500 13px/1.4 {_BODY_FONT};color:{_SLATE};">Expires in {minutes} minutes</div>
+          </td></tr>
+        </table>
+        {details_block}"""
+    return _email(
+        subject=subject, preheader=preheader, eyebrow=eyebrow, heading=heading, name=name, intro=intro, body=body,
+        safety=safety, text_lines=text_lines,
+        footer=(
+            f"We sent this because of an action on your {PRODUCT_NAME} account. Never share this code: "
+            f"{PRODUCT_NAME} will never ask you for it."
+        ),
+    )
+
+
+def _email(
+    *, subject: str, preheader: str, eyebrow: str, heading: str, name: str, intro: str, body: str, safety: str,
+    footer: str, text_lines: list[str],
+) -> Email:
+    """The branded layout every email shares: the mark, a card with the eyebrow, heading,
+    greeting and intro, then `body` (already-escaped HTML), the safety line and the footer."""
+    who = _first_name(name)
+    greeting = f"Hi {who}," if who else "Hi,"
+    logo = _logo()
+    mark = (
+        f'<img src="cid:{LOGO_CID}" width="40" height="36" alt="" '
+        'style="display:block;width:40px;height:36px;border:0;outline:none;" />'
+        if logo else ""
     )
     html = f"""<!doctype html>
 <html lang="en">
@@ -107,18 +130,12 @@ def _code_email(
         <h1 style="margin:10px 0 0;font:700 24px/1.25 {_HEADING_FONT};letter-spacing:-0.01em;color:{_INK};">{escape(heading)}</h1>
         <p style="margin:18px 0 0;font:400 15px/1.6 {_BODY_FONT};color:{_INK};">{escape(greeting)}</p>
         <p style="margin:8px 0 0;font:400 15px/1.6 {_BODY_FONT};color:{_SLATE};">{escape(intro)}</p>
-        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:22px 0 0;">
-          <tr><td align="center" style="background:{_ACCENT_TINT};border:1px solid {_ACCENT_LINE};border-radius:14px;padding:22px 12px;">
-            <div style="font:700 36px/1 {_CODE_FONT};letter-spacing:0.32em;padding-left:0.32em;color:{_INK};">{escape(code)}</div>
-            <div style="margin-top:10px;font:500 13px/1.4 {_BODY_FONT};color:{_SLATE};">Expires in {minutes} minutes</div>
-          </td></tr>
-        </table>
-        {details_block}
+        {body}
         <p style="margin:22px 0 0;font:400 13px/1.6 {_BODY_FONT};color:{_MUTED};">{escape(safety)}</p>
       </td></tr>
       <tr><td style="padding:20px 4px 0;font:400 12px/1.6 {_BODY_FONT};color:{_MUTED};">
         <strong style="color:{_SLATE};font-weight:600;">{PRODUCT_NAME}</strong> · {TAGLINE}<br>
-        We sent this because of an action on your {PRODUCT_NAME} account. Never share this code: {PRODUCT_NAME} will never ask you for it.
+        {escape(footer)}
       </td></tr>
     </table>
   </td></tr>
@@ -167,5 +184,55 @@ def sign_in_email(name: str, code: str, minutes: int, device: str | None = None)
             f"Your {PRODUCT_NAME} sign-in code is {code}.",
             *([f"Requested from: {device}."] if device else []),
             f"It expires in {minutes} minutes. If you didn't try to sign in, change your password.",
+        ],
+    )
+
+
+def approval_request_email(name: str, projects: list[str], url: str, days: int, message: str | None = None) -> Email:
+    """Content waiting on the doctor's approval: the projects, an optional note from whoever
+    sent it, and one button to the review page (no sign-in needed; the link is the key)."""
+    count = len(projects)
+    what = f"{count} pieces of content are" if count > 1 else "Your content is"
+    rows = "".join(
+        f'<tr><td style="padding:9px 0;border-top:1px solid {_LINE};font:600 14px/1.45 {_BODY_FONT};color:{_INK};">'
+        f"{escape(project)}</td></tr>"
+        for project in projects
+    )
+    note = (
+        f'<p style="margin:18px 0 0;padding:12px 14px;background:{_PAGE};border-radius:10px;'
+        f'font:400 14px/1.6 {_BODY_FONT};color:{_SLATE};white-space:pre-line;">{escape(message)}</p>'
+        if message else ""
+    )
+    body = f"""{note}
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:20px 0 0;">{rows}</table>
+        <table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:24px 0 0;">
+          <tr><td align="center">
+            <a href="{escape(url)}" style="display:inline-block;background:{_ACCENT};color:#FFFFFF;text-decoration:none;border-radius:12px;padding:15px 34px;font:700 16px/1 {_BODY_FONT};">Review content</a>
+          </td></tr>
+          <tr><td align="center" style="padding-top:12px;font:500 13px/1.4 {_BODY_FONT};color:{_SLATE};">The link works for {days} days</td></tr>
+        </table>"""
+    return _email(
+        subject=f"{what} ready for your approval" if count > 1 else f"Approve your content: {projects[0]}",
+        preheader=f"Review and approve {count} item{'s' if count > 1 else ''} on {PRODUCT_NAME}.",
+        eyebrow="Approval needed",
+        heading=f"{what} ready for your approval",
+        name=name,
+        intro=(
+            "Take a look before it goes out. Approve each one, or tell us what to change and it goes back "
+            "for editing."
+        ),
+        body=body,
+        safety="If the button doesn't work, copy this link into your browser: " + url,
+        footer=(
+            f"We sent this because someone asked for your approval on {PRODUCT_NAME}. Anyone with this link can "
+            "review this content, so please don't forward it."
+        ),
+        text_lines=[
+            f"{what} ready for your approval on {PRODUCT_NAME}:",
+            *[f"- {project}" for project in projects],
+            *(["", f"Note: {message}"] if message else []),
+            "",
+            f"Review content: {url}",
+            f"The link works for {days} days. Please don't forward it: anyone with it can review this content.",
         ],
     )

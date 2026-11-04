@@ -134,6 +134,22 @@ def test_s3_get_display_url_skips_presigning_when_public_base_configured():
         assert url == "https://cdn.medscribe.app/doctor-photos/5/a.png"
 
 
+def test_s3_display_url_for_signs_a_saved_object_url_and_leaves_others_alone():
+    with patch("app.services.providers.storage.s3_provider.boto3.client") as make_client:
+        client = MagicMock()
+        client.generate_presigned_url.return_value = "https://signed.example/x"
+        make_client.return_value = client
+
+        provider = S3StorageProvider(bucket="medscribe-assets", region="ap-south-1")
+        saved = "https://medscribe-assets.s3.ap-south-1.amazonaws.com/generated-images/abc.jpg"
+
+        assert provider.display_url_for(saved) == "https://signed.example/x"
+        client.generate_presigned_url.assert_called_once_with(
+            "get_object", Params={"Bucket": "medscribe-assets", "Key": "generated-images/abc.jpg"}, ExpiresIn=3600
+        )
+        assert provider.display_url_for("https://picsum.photos/1.jpg") == "https://picsum.photos/1.jpg"
+
+
 def test_local_get_display_url_uses_public_url_base(tmp_path):
     provider = LocalStorageProvider(root=str(tmp_path), public_url_base="http://192.168.1.27:8000/static")
     assert provider.get_display_url("doctor-photos/5/a.png") == "http://192.168.1.27:8000/static/doctor-photos/5/a.png"

@@ -51,7 +51,6 @@ an env var. Nothing outside the provider package needs to change when you add a 
 | Export to Instagram/Facebook | `social_publish/base.py` | `SOCIAL_PROVIDER` | `META_APP_ID` / `META_APP_SECRET` |
 | Asset storage | `storage/base.py` | `STORAGE_PROVIDER` | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_REGION` / `AWS_S3_BUCKET` / `AWS_S3_URL` |
 | Health-news discovery | `news/base.py` | `NEWS_PROVIDER` | `ANTHROPIC_API_KEY` (`claude`) or `GNEWS_API_KEY` (`gnews`) |
-| Translation (Hindi, Marathi, ...) | `translation/base.py` | `TRANSLATION_PROVIDER` | `SARVAM_API_KEY` (`sarvam`) |
 
 To wire up a real one: write `app/services/providers/<kind>/<name>_provider.py` implementing the
 ABC, add one `if` branch in that package's `registry.py`, fill in the credential(s) in `.env`,
@@ -65,23 +64,20 @@ flip the env var): `AnthropicContentProvider` (`CONTENT_PROVIDER=anthropic`), `R
 (`IMAGE_PROVIDER=replicate` - downloads FLUX's temporary output and re-uploads it through the
 storage provider so the URL stored on the asset is permanent), `ClaudeNewsProvider`
 (`NEWS_PROVIDER=claude` - Claude's server-side web search on the same Anthropic key; an article
-is kept only if its URL was in the search results the API returned), `GNewsProvider`
-(`NEWS_PROVIDER=gnews`), and `SarvamTranslationProvider` (`TRANSLATION_PROVIDER=sarvam`).
+is kept only if its URL was in the search results the API returned), and `GNewsProvider`
+(`NEWS_PROVIDER=gnews`).
 
-With `TRANSLATION_PROVIDER=sarvam`, Claude always writes English and Sarvam translates the
-patient-facing text (slides, captions, script lines) into the project's or Content Studio
-variant's language (`app/services/localization.py`). URLs, hashtags and numbers are kept as
-written, and hashtags are not translated. The default, `content`, has the content provider write
-other languages itself.
+Content in Hindi or Marathi is written by the content provider in that language from the start:
+ideas, hooks, the strategy, every asset and Content Studio language versions alike. Nothing is
+machine-translated. The stock caption disclaimer has a fixed Hindi and Marathi wording; one the
+doctor wrote is used as written.
 
-For local runs, `scripts
-un_local.ps1 -RealProviders` switches all four on with the keys in
-`.env` while keeping the local database and storage.
+For local runs, `scripts\run_local.ps1 -RealProviders` switches the real providers on with the
+keys in `.env` while keeping the local database and storage.
 
 ### Activating the real providers
 
-1. Fill in `ANTHROPIC_API_KEY` (and `REPLICATE_API_TOKEN` / `SARVAM_API_KEY` if you want real
-   images / translation) in `.env`, and pick `ANTHROPIC_MODEL` - any current model works, e.g.
+1. Fill in `ANTHROPIC_API_KEY` (and `REPLICATE_API_TOKEN` if you want real images) in `.env`, and pick `ANTHROPIC_MODEL` - any current model works, e.g.
    `claude-sonnet-5-5` or `claude-opus-5-5`. The adapter asks for its tool with
    `tool_choice: auto` rather than forcing it, because forced tool use returns a 400 on current
    models.
@@ -89,11 +85,11 @@ un_local.ps1 -RealProviders` switches all four on with the keys in
 3. `python scripts/smoke_generation.py --topic "Blood pressure basics"` - runs the exact
    strategy-approval pipeline (one Claude call for the whole package) with real keys and prints
    every asset. Add `--image scan.png` to send reference images, `--images replicate` for real
-   FLUX images, `--weekly-plan --news claude` for the weekly plan, `--language Hindi
-   --translation sarvam` for Sarvam translation. No database is touched; each run spends real
+   FLUX images, `--weekly-plan --news claude` for the weekly plan, `--language Hindi`
+   for Hindi copy. No database is touched; each run spends real
    API credit.
-4. Flip `CONTENT_PROVIDER=anthropic`, `IMAGE_PROVIDER=replicate`, `NEWS_PROVIDER=claude` and
-   `TRANSLATION_PROVIDER=sarvam` and restart.
+4. Flip `CONTENT_PROVIDER=anthropic`, `IMAGE_PROVIDER=replicate` and `NEWS_PROVIDER=claude` and
+   restart.
 
 Claude sees the doctor's reference images (uploaded on Create) as image blocks in the content
 package call, and uses them only to steer the image specs' visual direction.
@@ -167,11 +163,12 @@ sets the process environment controls which endpoint gets used.
 - **PlanDefinition** - static FREE/PRO/PREMIUM catalog (credits, images, storage, unlocked template tiers).
 - **UsageQuota** / **UsageLedgerEntry** - running totals + an append-only spend log, enforced by `app/services/usage_service.py`.
 - **WeeklyPlan** / **WeeklyPlanDay** - the 7-day idea calendar; a day can be accepted or regenerated (costs credits).
-- **ContentProject** / **ContentAsset** - the generation pipeline: Draft -> strategy approval (spends credits, generates all assets) -> In Review -> Approve (requires reviewed + all assets ready) -> Export.
+- **ContentProject** / **ContentAsset** - the generation pipeline: Draft -> strategy approval (spends credits, generates all assets) -> In Review -> Approve (requires reviewed + all assets ready; optionally via Awaiting Approval, the doctor's email approval) -> Export.
 - **ProjectReferenceImage** - images attached on Create; the bytes live in storage, and they're sent to Claude when assets are generated.
 - **Template** - the template library, gated by plan tier.
 - **TrendingTopic** - read-only inspiration feed.
 - **Notification** / **NotificationSettings** - per-doctor feed and channel preferences.
+- **ApprovalRequest** / **ApprovalItem** - one approval email and the doctor's decision on each project in it.
 - **DoctorSettings** - profile/content/brand/app preference groups.
 
 ## Endpoints
@@ -188,6 +185,12 @@ access token immediately, not just its next refresh.
 - `templates`: library with per-doctor unlock status
 - `trending`: trending topic feed
 - `notifications`: feed, unread count, mark one or all read, preferences
+- `approvals`: send one or more In Review projects to the doctor in one email (`POST /approvals`);
+  the link opens a **public** review page (`GET`/`POST /approvals/review/{token}`, no sign-in: the
+  token is the key, and only its SHA-256 is stored) where each project is approved (same credits as
+  in-app approval) or sent back with a comment. Projects wait as `Awaiting Approval`; any edit, a
+  newer email, or approving in the app ("Skip, I'm the doctor") withdraws the ask. Links expire
+  after 14 days (410).
 - `settings`: profile/content/brand/app preferences
 - `studio`: the **web-only** Content Studio. `GET /studio/access` works from any client and says
   whether to open it (`available`) or what to tell the doctor (`message`); every other studio

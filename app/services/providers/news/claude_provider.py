@@ -16,9 +16,10 @@ _MAX_AGE_DAYS = 60
 _MAX_EXCLUDED_IN_PROMPT = 60
 
 _SYSTEM_PROMPT = """\
-You find real, recent health news for DoCore, a tool that helps doctors in India turn \
-current health topics into calm, accurate patient-education posts. A doctor picks from what \
-you find, so every article must be real and worth explaining to patients.
+You find what is trending in health right now for DoCore, a tool that helps doctors in India \
+turn current health topics into calm, accurate patient-education posts. A doctor picks from \
+what you find, so every article must be real and about something people are actually \
+talking about, searching for or living through this week.
 
 How to work:
 - Use the web_search tool. Never answer from memory: every article you submit must be a page \
@@ -34,8 +35,16 @@ Never submit data pages: dashboards, case-count or statistics tables, live track
 air-quality or weather readings, search results, or topic and index pages.
 - Skip product press releases, sponsored or promotional content, opinion pieces, rumours, \
 celebrity gossip, and anything sensational or graphic, or that centres on one named patient.
-- Each article should give the doctor something useful to explain to patients: new guidance, \
-a notable study, a public-health alert, a seasonal risk, or a health myth in the news.
+- Look for what is trending and going on, not niche specialty news: seasonal illness and \
+outbreaks people are dealing with (fever, dengue, flu, heat, pollution), health trends and \
+fads people are trying or sharing (diets, supplements, fitness routines, viral health \
+claims), awareness days and campaigns this month, festival- and weather-linked health \
+issues, and public-health updates in the news. Prefer what affects many people in India \
+now over findings that only matter to specialists, such as lab studies or trials of one \
+branded drug.
+- Each article should give the doctor something useful to explain to patients: a seasonal \
+risk, a trend worth a doctor's view, a public-health update, new guidance, or a health myth \
+going around.
 - No two articles about the same story.
 
 Output: call the submit_news_articles tool once with the articles. Each description is your own \
@@ -66,8 +75,9 @@ _SUBMIT_SCHEMA: dict[str, Any] = {
 
 
 class ClaudeNewsProvider(NewsProvider):
-    """Health news found by Claude with Anthropic's server-side web search tool, on the
-    same ANTHROPIC_API_KEY as content generation.
+    """What is trending in health right now, found by Claude with Anthropic's server-side
+    web search tool (as news articles, so every item has a real source), on the same
+    ANTHROPIC_API_KEY as content generation.
 
     Claude only chooses: an article is kept only if its URL was in the web search results
     the API actually returned, and its title comes from that result, not from Claude. The
@@ -95,9 +105,11 @@ class ClaudeNewsProvider(NewsProvider):
             search_tool["user_location"] = {"type": "approximate", "country": self._country}
         tools = [search_tool, {"name": _SUBMIT_TOOL, "description": "Submit the news articles you found.", "input_schema": _SUBMIT_SCHEMA}]
         messages: list[dict[str, Any]] = [{"role": "user", "content": (
-            f"Today is {date.today().isoformat()}. Find {count} recent health-news articles relevant to a doctor "
-            f"specializing in {specialization}. If there aren't enough, fill the rest with general health news "
-            f"their patients would care about. Then call the `{_SUBMIT_TOOL}` tool."
+            f"Today is {date.today().isoformat()}. Find {count} recent articles on what is trending in health "
+            "right now: what people in India are talking about, searching for or dealing with this week. Don't "
+            f"limit it to {specialization} news; a doctor specializing in {specialization} will use them, so when "
+            "two trends are equally current, prefer the one their patients would relate to. Then call the "
+            f"`{_SUBMIT_TOOL}` tool."
             + _exclude_note(exclude)
         )}]
 

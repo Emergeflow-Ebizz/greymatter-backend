@@ -1,18 +1,20 @@
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator, model_validator
 
 from app.core.client_platform import ClientPlatform
 from app.models.enums import Language, PlanTier
 from app.schemas.doctor import DoctorProfile
 from app.schemas.project import ProjectOut
 from app.schemas.settings import DoctorSettingsOut, HexColor
+from app.services.caption_keywords import MAX_KEYWORD_LENGTH, MAX_KEYWORDS, is_english_keyword
 from app.services.providers.storage.registry import get_storage_provider
 
 Corner = Literal["tl", "tr", "bl", "br", "hidden"]
 
 MAX_SLIDES = 10
 MAX_STUDIO_IMAGES = 12
+MAX_SLIDE_ELEMENTS = 60
 
 # Every typeface the studio offers. The web app's src/lib/studioFonts.js holds the same list
 # with each face's category, weights and body pairing; keep the two in step.
@@ -79,6 +81,12 @@ class StudioDesign(BaseModel):
     """Heading size in px on the 400px-wide editing canvas; exports scale it to 1080px."""
     photo_position: Corner = "br"
     logo_position: Corner = "tr"
+    closing_slide: bool = True
+    """Every carousel ends on one closing slide: the doctor's contact details and a call to
+    action. The clients draw it from the profile and `closing_cta`; it is never stored as a
+    slide and doesn't count toward MAX_SLIDES."""
+    closing_cta: str | None = Field(default=None, max_length=120)
+    """The closing slide's call to action. Null = the clients' default ("Book your consultation today")."""
 
     @model_validator(mode="after")
     def _photo_and_logo_need_their_own_corner(self) -> "StudioDesign":
@@ -160,6 +168,24 @@ class TemplateFields(BaseModel):
     image: TemplateImage | None = None
 
 
+class SlideElement(BaseModel):
+    """A template's decorative element as the doctor moved or restyled it on one slide. The
+    web app draws it; the server only stores it."""
+
+    dx: float = Field(default=0, ge=-100, le=100)
+    """Horizontal offset, as a percentage of the canvas width."""
+    dy: float = Field(default=0, ge=-100, le=100)
+    """Vertical offset, as a percentage of the canvas height."""
+    scale: float = Field(default=1, ge=0.3, le=3)
+    hidden: bool = False
+    color: HexColor | None = None
+    text: str | None = Field(default=None, max_length=300)
+    """Replaces a decorative text (a badge, a label)."""
+
+
+ElementKey = Annotated[str, StringConstraints(max_length=40, pattern=r"^[a-z0-9_-]+$")]
+
+
 class StudioSlide(BaseModel):
     heading: str = Field(max_length=160)
     body: str = Field(default="", max_length=500)
@@ -173,6 +199,8 @@ class StudioSlide(BaseModel):
     template: TemplateFields | None = None
     """A designed template's fields (projects made with one); heading/body mirror its
     title and body."""
+    elements: dict[ElementKey, SlideElement] = Field(default_factory=dict, max_length=MAX_SLIDE_ELEMENTS)
+    """The template's decorative elements the doctor moved, resized, recoloured or hid, by key."""
 
     @model_validator(mode="after")
     def _mirror_template_words(self) -> "StudioSlide":
@@ -200,6 +228,25 @@ class StudioSaveRequest(StudioContent):
 
 class LanguageRequest(BaseModel):
     language: Language
+
+
+class CaptionRegenerateRequest(LanguageRequest):
+    """Regenerate on the studio's caption: the language, and the doctor's own search keywords
+    to write the new caption around (English only, whatever the language). None keeps the
+    keywords from the doctor's profile."""
+
+    keywords: list[str] | None = Field(default=None, max_length=MAX_KEYWORDS)
+
+    @field_validator("keywords")
+    @classmethod
+    def _english_keywords(cls, values: list[str] | None) -> list[str] | None:
+        if values is None:
+            return None
+        cleaned = list(dict.fromkeys(" ".join(v.split()) for v in values if v and v.strip()))
+        for keyword in cleaned:
+            if len(keyword) > MAX_KEYWORD_LENGTH or not is_english_keyword(keyword):
+                raise ValueError(f"Keywords are written in English, up to {MAX_KEYWORD_LENGTH} characters: {keyword!r}")
+        return cleaned
 
 
 class BackgroundRegenerateRequest(BaseModel):
@@ -253,6 +300,12 @@ class StudioWorkspaceOut(BaseModel):
     """Name, credential, clinic, photo and logo URLs for the branded lockup."""
     settings: DoctorSettingsOut
     """Brand preferences (palette, typeface, watermark position), disclaimer and citations."""
+    source_line: str | None = None
+    """"Source: <publisher> - <url>" when the project came from a real news article, for the
+    studio's "Include sources" switch; None when there is no source to cite."""
+    keyword_suggestions: list[str] = []
+    """English location keywords from the doctor's profile ("Cardiologist in Pune"), offered
+    for the caption's keywords line."""
     design: StudioDesign
     """Saved design, or the defaults (logo corner from Brand preferences)."""
     content: dict[Language, StudioContent] = {}

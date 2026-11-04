@@ -1,11 +1,14 @@
 import base64
+import copy
+import json
+import logging
 import secrets
 from collections.abc import Collection, Sequence
 from typing import Any
 
 import anthropic
 
-from app.models.enums import AssetKey
+from app.models.enums import AssetKey, Language
 from app.services.providers.common import (
     IMAGE_ASPECT_RATIO,
     PANORAMA_ASPECT,
@@ -18,6 +21,9 @@ from app.services.providers.common import (
     NewsArticle,
     ReferenceImage,
     DEFAULT_VIDEO_SECONDS,
+    REEL_MAX_WORDS,
+    REEL_SECONDS,
+    REEL_WORDS,
     ScriptLength,
     TemplateCarousel,
     duration_label,
@@ -64,6 +70,25 @@ Keep copy concise - this is social content, not an article.
 English. Image specs are the exception: always write them in English, because the image \
 model only understands English.
 - Hashtags always start with # and contain no spaces.
+
+Writing in Hindi or Marathi (when the request's language is one of them):
+- Write it first-hand, the way an educated native speaker from Maharashtra or North India \
+would write for patients, never a translation of English sentences. Build each sentence in \
+that language's own order (subject, object, verb last) and idiom.
+- The grammar must be flawless: gender and number agreement between nouns, adjectives and \
+verbs; correct verb endings and tenses; the right postpositions (Hindi को, से, में, पर, का/की/के; \
+Marathi case endings such as -ला, -ने, -त, -चा/-ची/-चे joined to the word); and correct \
+spelling with the right matras, nukta, anusvara and halant.
+- Marathi is its own language: never put Hindi words, verb forms or postpositions in Marathi \
+copy (write "आहे", "करा", "तुमच्या", not "है", "करें", "आपके"), and keep Hindi free of \
+Marathi forms.
+- Address the reader one way throughout: "आप" in Hindi and "तुम्ही" in Marathi, with the \
+matching verb forms in every sentence.
+- Use the words patients actually say. Where everyday speech uses an English medical word \
+(BP, sugar, thyroid, scan), write it in Devanagari as people say it (बीपी, शुगर) rather than a \
+rare Sanskritised term; otherwise use the common native word (मधुमेह/डायबिटीज, ताप/बुखार).
+- Punctuate in the language's own way: end sentences with "।" in Hindi and "." in Marathi, \
+and keep numbers as plain digits.
 - Don't write a disclaimer such as "this is general information, not medical advice": \
 the app adds the doctor's own disclaimer to every caption. Spend the words on the content.
 
@@ -100,7 +125,9 @@ detail that could identify a real patient.
 Grounding:
 - When you are given source material (e.g. real news articles for a weekly content \
 calendar), you may only select, order, and label from what you were given - never invent \
-a topic, article, or source that wasn't provided.
+an article or source that wasn't provided. The topics you write from them are medical \
+patient-education topics (a condition, symptom, test, habit, prevention or treatment \
+question the story points to), never the news headline or a news report.
 - When a request includes background from the news article a topic came from, use it so \
 the content explains that story accurately. Don't repeat its figures, percentages or study \
 numbers, and don't name or cite the article: the app adds the source line itself.
@@ -248,8 +275,8 @@ _POST_RULES = (
     "sentence (under 140 characters), written over the post's background picture"
 )
 
-# About 150 spoken words a minute: a 30-second reel holds roughly 75, and the video script
-# (the longer explainer) runs 75-90 seconds, roughly 200.
+# About 130 spoken words a minute: a reel runs one minute at most (REEL_SECONDS), roughly
+# 130 words, and the video script is as long as the doctor chose (video_word_range).
 _SCRIPT_COMMON_RULES = (
     "Write each time range in English digits, like '0-3s'. The Hook beat is the first thing the viewer "
     f"hears: {_HOOK_RULES} Write every beat as something a doctor would actually say out loud to camera, "
@@ -259,9 +286,10 @@ _SCRIPT_COMMON_RULES = (
 )
 _SCRIPT_RULES: dict[ScriptLength, str] = {
     "reel": (
-        "Five beats - Hook, Problem, Payoff, Proof, CTA - with exactly those English labels. Keep the whole "
-        "script to about 75 spoken words (never more than 80) so it fits 30 seconds: one short sentence per "
-        "beat, two at most. " + _SCRIPT_COMMON_RULES
+        "Five beats - Hook, Problem, Payoff, Proof, CTA - with exactly those English labels. A reel runs "
+        f"{REEL_SECONDS} seconds at most: keep the whole script to about {REEL_WORDS} spoken words (never more "
+        f"than {REEL_MAX_WORDS}), one or two short sentences per beat. The first beat starts at 0s and the last "
+        f"beat ends by {REEL_SECONDS}s. " + _SCRIPT_COMMON_RULES
     ),
 }
 
@@ -284,7 +312,7 @@ def _script_rules(length: ScriptLength, seconds: int) -> str:
 
 
 def _script_duration(length: ScriptLength, seconds: int) -> str:
-    return "30-second" if length == "reel" else f"{duration_label(seconds)} ({seconds}-second)"
+    return f"{REEL_SECONDS}-second (at most)" if length == "reel" else f"{duration_label(seconds)} ({seconds}-second)"
 
 
 # What each tone and audience changes in the copy. A value the apps don't offer (typed in,
@@ -335,6 +363,26 @@ def _background_note(background: str) -> str:
     return f"Background:\n{background.strip()}\n\n"
 
 
+def _keywords_note(keywords: Sequence[str], language: str) -> str:
+    """The doctor's search phrases, for a caption people find on Instagram by searching for a
+    doctor near them. They stay in English, exactly as typed, inside any language's caption."""
+    phrases = [k.strip() for k in keywords if k and k.strip()]
+    if not phrases:
+        return ""
+    english = "" if language == "English" else (
+        f" Write them exactly as given, in English and in Latin letters, inside the {language} sentences: "
+        "don't translate or transliterate them."
+    )
+    return (
+        "\n\nThe doctor wants this post found by people searching for these phrases: "
+        + "; ".join(f'"{p}"' for p in phrases)
+        + ". Work each one into the caption's own sentences once, where it reads naturally - for example in "
+        "the nudge to see a doctor, as where the doctor practises - so the caption still sounds like the doctor "
+        "talking, never a list of keywords or a sales pitch, and no claims like 'best' or 'top'." + english
+        + " Keep the caption under 600 characters."
+    )
+
+
 def _reference_note(count: int) -> str:
     """Prompt preamble for calls that carry the doctor's reference images."""
     if not count:
@@ -348,6 +396,48 @@ def _reference_note(count: int) -> str:
 
 _MODEL_SPEC_FIELDS = ("subject", "medical_context", "visual_concept", "style", "composition", "negative_prompt")
 
+ENGLISH = Language.ENGLISH.value
+logger = logging.getLogger("medscribe.generation")
+
+# Never proofread: image specs are English instructions for the image model, hashtags are
+# tags, and `t` is a beat's time range.
+_NOT_COPY = {"hashtags", "t"}
+
+
+def _topics_language(language: str) -> str:
+    """For topic lists (weekly plan, series, day ideas): the doctor's language, written natively."""
+    if language == ENGLISH:
+        return ""
+    return (
+        f"\nWrite every topic and label natively in {language}, as a doctor would say it to {language}-speaking "
+        f"patients (not translated from English), with correct {language} grammar and spelling. Keep everyday "
+        "medical words patients actually use."
+    )
+
+
+def _copy_slots(value: Any, path: tuple = ()) -> list[tuple]:
+    """Paths to every string in a tool answer that is copy in a non-Latin script."""
+    if isinstance(value, str):
+        return [path] if any(ord(c) > 0x24F for c in value) else []
+    if isinstance(value, dict):
+        return [p for k, v in value.items() if k not in _NOT_COPY and "image_spec" not in k
+                for p in _copy_slots(v, (*path, k))]
+    if isinstance(value, list):
+        return [p for i, v in enumerate(value) for p in _copy_slots(v, (*path, i))]
+    return []
+
+
+def _get_slot(value: Any, path: tuple) -> Any:
+    for step in path:
+        value = value[step]
+    return value
+
+
+def _set_slot(value: Any, path: tuple, text: str) -> None:
+    for step in path[:-1]:
+        value = value[step]
+    value[path[-1]] = text
+
 
 def _image_spec_from_dict(d: dict[str, Any], aspect_ratio: str = IMAGE_ASPECT_RATIO, panels: int = 1,
                           seed: int | None = None) -> ImageSpec:
@@ -359,7 +449,8 @@ def _image_spec_from_dict(d: dict[str, Any], aspect_ratio: str = IMAGE_ASPECT_RA
 class AnthropicContentProvider(ContentGenerationProvider):
     """Real Claude-backed adapter. Every method makes exactly one Anthropic request that
     offers a single tool, so the answer comes back as structured tool input rather than
-    free text that has to be parsed hopefully.
+    free text that has to be parsed hopefully. Copy written in Hindi or Marathi gets one
+    more request: a native-editor proofread of its lines (see _proofread).
 
     tool_choice is "auto" (plus an explicit instruction to call the tool), not a forced
     tool: forcing returns a 400 on current models (Claude Sonnet 5.5, Claude Opus 5.5,
@@ -374,6 +465,23 @@ class AnthropicContentProvider(ContentGenerationProvider):
         self._client = client or anthropic.AsyncAnthropic(api_key=api_key, timeout=300.0)
 
     async def _call_tool(
+        self,
+        prompt: str,
+        tool_name: str,
+        description: str,
+        input_schema: dict[str, Any],
+        max_tokens: int = _DEFAULT_MAX_TOKENS,
+        images: Sequence[ReferenceImage] = (),
+        language: str | None = None,
+    ) -> dict[str, Any]:
+        """`language`: the language the patient-facing copy is written in. Anything other
+        than English is proofread by a second request before it is returned."""
+        result = await self._request(prompt, tool_name, description, input_schema, max_tokens, images)
+        if language and language != ENGLISH:
+            result = await self._proofread(result, language)
+        return result
+
+    async def _request(
         self,
         prompt: str,
         tool_name: str,
@@ -413,14 +521,64 @@ class AnthropicContentProvider(ContentGenerationProvider):
             raise AnthropicGenerationError(f"Claude ran out of tokens before finishing '{tool_name}'")
         raise AnthropicGenerationError(f"Anthropic response did not include the expected '{tool_name}' tool call")
 
-    async def generate_ideas(self, specialization: str, count: int) -> list[dict[str, str]]:
+    async def _proofread(self, result: dict[str, Any], language: str) -> dict[str, Any]:
+        """A native-editor pass over every patient-facing line of a Hindi or Marathi answer:
+        grammar, agreement, spelling and word choice, never the meaning or the length. Only
+        lines in the language's own script are sent; image specs, hashtags and beat times
+        stay as written. A failed or malformed pass keeps the first draft rather than
+        losing the content."""
+        slots = _copy_slots(result)
+        if not slots:
+            return result
+        texts = [_get_slot(result, path) for path in slots]
+        try:
+            answer = await self._request(
+                prompt=(
+                    f"You are a senior {language} copy editor and a native speaker. Proofread these {len(texts)} "
+                    f"lines of patient-education copy written in {language}, given as a JSON array:\n"
+                    f"{json.dumps(texts, ensure_ascii=False)}\n\n"
+                    "Fix every error of grammar, gender and number agreement, verb form, postposition or case "
+                    "ending, spelling (matras, nukta, anusvara, halant) and punctuation. Replace words from another "
+                    "language that slipped in (Hindi forms in Marathi, Marathi forms in Hindi) and any phrase that "
+                    "reads like a word-for-word translation, with what a native speaker would naturally write. Keep "
+                    "the address form consistent across all lines. Don't change the meaning, the facts, the tone, "
+                    "line breaks, emoji, numbers, hashtags, or English words written in Latin letters, and keep "
+                    "each line about as long as it is. A line that is already correct comes back unchanged. Return "
+                    f"exactly {len(texts)} lines, in the same order."
+                ),
+                tool_name="submit_proofread",
+                description="Submit the corrected lines, one per input line, in order.",
+                input_schema={
+                    "type": "object",
+                    "properties": {"lines": {"type": "array", "items": {"type": "string"}}},
+                    "required": ["lines"],
+                },
+            )
+        except (AnthropicGenerationError, anthropic.APIError):
+            logger.warning("Proofreading the %s copy failed; keeping the first draft", language, exc_info=True)
+            return result
+        lines = answer.get("lines")
+        if not isinstance(lines, list) or len(lines) != len(texts) or not all(isinstance(t, str) and t.strip() for t in lines):
+            logger.warning("Proofreading the %s copy returned %s lines for %d; keeping the first draft",
+                           language, len(lines) if isinstance(lines, list) else "no", len(texts))
+            return result
+        out = copy.deepcopy(result)
+        for path, text in zip(slots, lines, strict=True):
+            _set_slot(out, path, text)
+        return out
+
+    async def generate_ideas(self, specialization: str, count: int, language: str = ENGLISH) -> list[dict[str, str]]:
         result = await self._call_tool(
             prompt=(
                 f"Suggest {count} patient-education content topic ideas for a doctor specializing in "
-                f"{specialization}. Each needs a short topic phrase and a one-to-three-word genre label that "
-                "fits it (e.g. 'Myth busting' only for a topic that corrects a myth)."
+                f"{specialization}. Each is a medical topic patients of this doctor ask about or should know (a "
+                "condition, symptom, test, habit, prevention or treatment question), written as a topic, never "
+                "as a news headline or a news report. Each needs a short topic phrase and a one-to-three-word "
+                "genre label that fits it (e.g. 'Myth busting' only for a topic that corrects a myth)."
+                + _topics_language(language)
             ),
             tool_name="submit_ideas",
+            language=language,
             description="Submit the generated topic ideas.",
             input_schema={
                 "type": "object",
@@ -440,21 +598,27 @@ class AnthropicContentProvider(ContentGenerationProvider):
         return result["ideas"][:count]
 
     async def generate_topic_series(
-        self, title: str, description: str, specialization: str, count: int = 7
+        self, title: str, description: str, specialization: str, count: int = 7, language: str = ENGLISH
     ) -> list[dict[str, str]]:
         story = title.strip() + (f": {description.strip()}" if description and description.strip() else "")
         result = await self._call_tool(
             prompt=(
-                f"A doctor specializing in {specialization} wants a {count}-day content series for patients on this "
-                f"trending health story:\n{story}\n\n"
-                f"Write {count} daily topics, each a different angle patients care about, in an order that builds "
-                "over the week: day 1 explains the news itself in plain words, then angles such as who it affects, "
-                "what causes it, a common belief that isn't quite right, prevention, when to see a doctor, and a "
-                "practical takeaway. Use only what the story says or widely accepted guidance; no statistics, "
-                "nothing alarming. For each give: topic (a patient-friendly title under 80 characters, not "
-                "clickbait) and label (one to three words naming the angle, e.g. 'The news', 'Who is at risk')."
+                f"A doctor specializing in {specialization} wants a {count}-day patient-education series prompted by "
+                f"what is trending in health right now:\n{story}\n\n"
+                "The trend is only the starting point. Find the medical subject underneath it (the condition, "
+                "symptom, body system, test, habit or treatment it is really about), then write "
+                f"{count} daily topics on that subject, each a different angle patients care about, in an order "
+                "that builds over the week: what it is, who is at risk, what causes it, early signs, a common belief "
+                "that isn't quite right, prevention, when to see a doctor, a practical takeaway. Every topic is a "
+                "medical topic, never news: don't retell the story, don't mention the report, study, event or "
+                "outlet, and don't use news words like 'new study', 'alert', 'report' or 'experts warn'. Use widely "
+                "accepted medical guidance; no statistics, nothing alarming. For each give: topic (a patient-friendly "
+                "title under 80 characters, not clickbait) and label (one to three words naming the angle, e.g. "
+                "'The basics', 'Who is at risk', 'Early signs')."
+                + _topics_language(language)
             ),
             tool_name="submit_series",
+            language=language,
             description="Submit the daily topics, in order.",
             input_schema={
                 "type": "object",
@@ -480,18 +644,20 @@ class AnthropicContentProvider(ContentGenerationProvider):
         return days
 
     async def generate_strategy(
-        self, topic: str, content_type: str, audience: str, tone: str, background: str = ""
+        self, topic: str, content_type: str, audience: str, tone: str, background: str = "", language: str = "English",
     ) -> str:
         result = await self._call_tool(
             prompt=_background_note(background) + _voice_brief(audience, tone) + (
                 f"Write a short content strategy (one paragraph, at most 80 words) for a {tone} {content_type} "
-                f"about '{topic}', aimed at {audience}. It is the plan the doctor approves before anything is "
+                f"about '{topic}', aimed at {audience}, in {language} (the language the content is written in, so "
+                "the hook is its real opening line). It is the plan the doctor approves before anything is "
                 "generated: give the hook as the exact opening line, then the two or three points the content "
                 f"covers, and the single takeaway. {_HOOK_RULES} "
                 "Don't list the rules the content follows (such as avoiding statistics or alarm), and don't write "
                 "sources or a citation; the app adds the doctor's disclaimer and any source line."
             ),
             tool_name="submit_strategy",
+            language=language,
             description="Submit the content strategy paragraph.",
             input_schema={"type": "object", "properties": {"strategy": {"type": "string"}}, "required": ["strategy"]},
         )
@@ -523,16 +689,18 @@ class AnthropicContentProvider(ContentGenerationProvider):
         result = await self._call_tool(
             prompt=_background_note(background) + _voice_brief(audience, tone) + (
                 f"Suggest {count} ideas for a {tone} {content_type} about '{topic}', aimed at {audience}; the "
-                f"content itself will be written in {language} later.\n{asks}"
+                f"content will be written in {language}.\n{asks}"
                 "Make each idea a genuinely different angle on the topic (for example a common belief that isn't "
                 "quite right, an everyday moment, what actually happens in the body, a practical how-to, a "
-                "question patients ask in clinic), not five versions of one idea. For each give, in English:\n"
+                "question patients ask in clinic), not five versions of one idea. For each give, written natively "
+                f"in {language} (not translated from English):\n"
                 "- title: a short working title (under 8 words) so the doctor can tell the ideas apart\n"
                 f"- hook: the exact opening line of the content. {_HOOK_RULES}\n"
                 "- plan: two or three plain sentences (under 70 words) on the points it covers and the one "
                 "takeaway. Don't list the rules the content follows, and don't write sources or a citation."
             ),
             tool_name="submit_ideas",
+            language=language,
             description="Submit the content ideas.",
             input_schema={
                 "type": "object",
@@ -572,16 +740,17 @@ class AnthropicContentProvider(ContentGenerationProvider):
         result = await self._call_tool(
             prompt=_background_note(background) + _voice_brief(audience, tone) + (
                 f"This is one idea for a {tone} {content_type} about '{topic}', aimed at {audience}; the content "
-                f"itself will be written in {language} later.\n"
+                f"will be written in {language}.\n"
                 f"Title: {idea.title}\nHook: {idea.hook}\nPlan: {idea.plan}\n\n"
                 f'The doctor wants it refined, in their own words: "{details}".\n'
-                "Rewrite this one idea to follow that, keeping whatever still fits. In English:\n"
+                f"Rewrite this one idea to follow that, keeping whatever still fits. Written natively in {language}:\n"
                 "- title: a short working title (under 8 words)\n"
                 f"- hook: the exact opening line of the content. {_HOOK_RULES}\n"
                 "- plan: two or three plain sentences (under 70 words) on the points it covers and the one "
                 "takeaway. Don't list the rules the content follows, and don't write sources or a citation."
             ),
             tool_name="submit_idea",
+            language=language,
             description="Submit the refined idea.",
             input_schema={
                 "type": "object",
@@ -599,14 +768,15 @@ class AnthropicContentProvider(ContentGenerationProvider):
 
     async def generate_caption(
         self, topic: str, language: str, background: str = "", audience: str = "Patients (general)",
-        tone: str = "Educational",
+        tone: str = "Educational", keywords: Sequence[str] = (),
     ) -> dict[str, Any]:
         result = await self._call_tool(
             prompt=_background_note(background) + _voice_brief(audience, tone) + (
                 f"Write a social-media caption about '{topic}' for {audience}, in a {tone} tone, in {language}: "
                 f"{_CAPTION_RULES}."
-            ),
+            ) + _keywords_note(keywords, language),
             tool_name="submit_caption",
+            language=language,
             description="Submit the caption and hashtags.",
             input_schema={
                 "type": "object",
@@ -630,6 +800,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 "needs a time range, its label, and the spoken text."
             ),
             tool_name="submit_script",
+            language=language,
             description="Submit the beat-by-beat video script.",
             input_schema={
                 "type": "object",
@@ -651,7 +822,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
             },
         )
         beats = result["beats"]
-        return {"beats": fit_beat_times(beats, 30 if length == "reel" else seconds)}
+        return {"beats": fit_beat_times(beats, REEL_SECONDS if length == "reel" else seconds)}
 
     async def generate_carousel_content(
         self,
@@ -672,6 +843,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 f"{_backgrounds_brief(slide_count)} Never include patient-identifying details."
             ),
             tool_name="submit_carousel",
+            language=language,
             description="Submit the carousel slides and their background panorama specs.",
             input_schema={
                 "type": "object",
@@ -743,6 +915,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 "Never include patient-identifying details."
             ),
             tool_name="submit_template_carousel",
+            language=language,
             description="Submit the template carousel's fields and its picture specs.",
             input_schema={"type": "object", "properties": properties, "required": list(properties)},
         )
@@ -776,71 +949,6 @@ class AnthropicContentProvider(ContentGenerationProvider):
             input_schema={"type": "object", "properties": {"image_spec": _IMAGE_SPEC_SCHEMA}, "required": ["image_spec"]},
         )
         return _image_spec_from_dict(result["image_spec"], aspect_ratio=aspect)
-
-    async def translate_texts(self, texts: list[str], target_language: str) -> list[str]:
-        if not texts:
-            return []
-        numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
-        result = await self._call_tool(
-            prompt=(
-                f"Translate each of these {len(texts)} short pieces of a patient-education carousel into "
-                f"{target_language}. Keep the medical meaning exactly and the same plain, friendly register. Each "
-                "piece sits in a fixed-size box, so keep it about as long as the original; keep numbers, units and "
-                f"acronyms as they are. Return exactly {len(texts)} translations in the same order.\n\n{numbered}"
-            ),
-            tool_name="submit_translations",
-            description="Submit the translations, in order.",
-            input_schema={
-                "type": "object",
-                "properties": {"translations": {"type": "array", "items": {"type": "string"}}},
-                "required": ["translations"],
-            },
-        )
-        translated = [str(t) for t in result["translations"]]
-        if len(translated) != len(texts):
-            raise AnthropicGenerationError(f"Claude returned {len(translated)} of {len(texts)} translations")
-        return translated
-
-    async def translate_content(
-        self, slides: list[dict[str, str]], caption: str, hashtags: list[str], target_language: str
-    ) -> dict[str, Any]:
-        numbered = "\n".join(
-            f"{i + 1}. heading: {s['heading']}\n   body: {s['body']}" for i, s in enumerate(slides)
-        )
-        result = await self._call_tool(
-            prompt=(
-                f"Translate this patient-education carousel and its caption into {target_language}. Keep the "
-                "medical meaning exactly - no added, dropped or softened claims - and keep the same plain, "
-                "friendly register. Return exactly the same number of slides in the same order; keep an empty "
-                "body empty. The slides are drawn on a fixed canvas, so each translated heading must stay under "
-                "60 characters and each body under 140: choose tighter wording rather than drop meaning. "
-                "Keep hashtags that are names or acronyms; translate the rest only where a "
-                f"{target_language} hashtag is in common use.\n\n"
-                f"Slides:\n{numbered}\n\nCaption:\n{caption}\n\nHashtags: {' '.join(hashtags)}"
-            ),
-            tool_name="submit_translation",
-            description="Submit the translated slides, caption and hashtags.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "slides": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {"heading": {"type": "string"}, "body": {"type": "string"}},
-                            "required": ["heading", "body"],
-                        },
-                    },
-                    "caption": {"type": "string"},
-                    "hashtags": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["slides", "caption", "hashtags"],
-            },
-        )
-        translated = [{"heading": s["heading"], "body": s["body"]} for s in result["slides"]]
-        if len(translated) != len(slides):
-            raise AnthropicGenerationError(f"Claude returned {len(translated)} of {len(slides)} translated slides")
-        return {"slides": translated, "caption": result["caption"], "hashtags": result["hashtags"]}
 
     async def generate_image_specs(
         self,
@@ -891,6 +999,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 "background picture (a 4:5 portrait) - only the visual information an image model needs."
             ),
             tool_name="submit_post",
+            language=language,
             description="Submit the post's words and its background image spec.",
             input_schema={
                 "type": "object",
@@ -901,7 +1010,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
         return {"heading": result["heading"], "body": result["body"], "image_spec": _image_spec_from_dict(result["image_spec"])}
 
     async def generate_weekly_plan(
-        self, articles: list[NewsArticle], specialization: str, day_count: int = 7
+        self, articles: list[NewsArticle], specialization: str, day_count: int = 7, language: str = ENGLISH
     ) -> list[WeeklyPlanAssignment]:
         article_list = "\n".join(f"{i}. {a.title} - {a.description}" for i, a in enumerate(articles))
         result = await self._call_tool(
@@ -909,16 +1018,23 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 f"Here are {len(articles)} real, current health-news articles (numbered 0-{len(articles) - 1}):\n"
                 f"{article_list}\n\n"
                 f"A doctor specializing in {specialization} wants a {day_count}-day patient-education content "
-                "calendar built from these articles. Choose and order the most relevant ones - do not invent "
-                "a topic that isn't one of the articles above, and skip any that aren't suitable for "
-                "calm patient education. Prefer stories a patient can understand or act on (guidance, "
-                "prevention, seasonal risks, myths) over ones that only matter to specialists, such as lab "
-                "findings or trials of a single branded drug. Use each day index "
-                f"(0-{day_count - 1}) exactly once and each article at most once. For each day, return "
-                "the day index, the source article's number from the list above, and a short "
-                "(under 60 characters) display label for that day."
+                "calendar prompted by what these articles show is happening in health right now. Choose and "
+                "order the most relevant ones, and skip any that aren't suitable for calm patient education. "
+                "Prefer stories a patient can understand or act on (guidance, prevention, seasonal risks, myths) "
+                "over ones that only matter to specialists, such as lab findings or trials of a single branded "
+                f"drug. Use each day index (0-{day_count - 1}) exactly once and each article at most once. For "
+                "each day, return the day index, the source article's number from the list above, a topic, and a "
+                "short (under 60 characters) display label for that day.\n"
+                "The topic is the day's medical patient-education topic (under 80 characters): the condition, "
+                "symptom, test, habit, prevention or treatment question the article points to, as a doctor would "
+                "title a talk for patients. It must not read like news: don't reuse the headline, don't mention "
+                "the report, study, event or outlet, and don't use news words like 'new study', 'alert', 'report' "
+                "or 'experts warn'. For example, an article on a rise in dengue cases after the monsoon becomes "
+                "'Dengue: warning signs that need a doctor', not 'Dengue cases surge in Mumbai'."
+                + _topics_language(language)
             ),
             tool_name="submit_weekly_plan",
+            language=language,
             description="Submit the day-by-day article assignments.",
             input_schema={
                 "type": "object",
@@ -930,9 +1046,10 @@ class AnthropicContentProvider(ContentGenerationProvider):
                             "properties": {
                                 "day_index": {"type": "integer"},
                                 "source_index": {"type": "integer"},
+                                "topic": {"type": "string"},
                                 "label": {"type": "string"},
                             },
-                            "required": ["day_index", "source_index", "label"],
+                            "required": ["day_index", "source_index", "topic", "label"],
                         },
                     }
                 },
@@ -943,7 +1060,8 @@ class AnthropicContentProvider(ContentGenerationProvider):
         # day_index can never put two ideas on one weekday.
         days = sorted(result["days"][:day_count], key=lambda d: d.get("day_index", 0))
         return [
-            WeeklyPlanAssignment(day_index=i, source_index=day["source_index"] % len(articles), label=day["label"])
+            WeeklyPlanAssignment(day_index=i, source_index=day["source_index"] % len(articles), label=day["label"],
+                                 topic=str(day.get("topic") or "").strip()[:255])
             for i, day in enumerate(days)  # % self-heals an out-of-range source_index
         ]
 
@@ -960,6 +1078,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
         parts: Collection[AssetKey] = ALL_ASSETS,
         carousel_template: CarouselTemplate | None = None,
         video_seconds: int = DEFAULT_VIDEO_SECONDS,
+        pictures: bool = True,
     ) -> ContentPackage:
         parts = set(parts)
         caption = AssetKey.CAPTION in parts
@@ -978,7 +1097,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
             properties["caption"] = {"type": "string"}
             properties["hashtags"] = {"type": "array", "items": {"type": "string"}}
         if reel:
-            lines.append(f"- a 30-second reel script. {_SCRIPT_RULES['reel']}")
+            lines.append(f"- a reel script of at most {REEL_SECONDS} seconds. {_SCRIPT_RULES['reel']}")
             properties["reel_script_beats"] = {"type": "array", "items": _BEAT_SCHEMA}
         if script:
             lines.append(
@@ -986,7 +1105,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 + (" that goes deeper than the reel" if reel else "") + f". {_video_rules(video_seconds)}"
             )
             properties["video_script_beats"] = {"type": "array", "items": _BEAT_SCHEMA}
-        template_pictures = template_images_brief(carousel_template) if carousel and carousel_template else ""
+        template_pictures = template_images_brief(carousel_template) if carousel and carousel_template and pictures else ""
         if carousel and carousel_template:
             lines.append(f"- a carousel (carousel_template). {template_brief(carousel_template)}")
             properties["carousel_template"] = template_slides_schema(carousel_template)
@@ -995,9 +1114,10 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 properties["carousel_image_specs"] = {"type": "array", "items": _IMAGE_SPEC_SCHEMA}
         elif carousel:
             lines.append(f"- {slide_count} carousel slides. {_SLIDE_RULES}")
-            lines.append(f"- {_backgrounds_brief(slide_count)}")
             properties["carousel_slides"] = {"type": "array", "items": _SLIDE_SCHEMA}
-            properties["carousel_image_specs"] = {"type": "array", "items": _IMAGE_SPEC_SCHEMA}
+            if pictures:
+                lines.append(f"- {_backgrounds_brief(slide_count)}")
+                properties["carousel_image_specs"] = {"type": "array", "items": _IMAGE_SPEC_SCHEMA}
         if generic:
             lines.append("- 4 standalone image specs for a set of supporting images, sharing one style")
             properties["generic_image_specs"] = {"type": "array", "items": _IMAGE_SPEC_SCHEMA}
@@ -1012,7 +1132,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
             "\n\nEvery image spec must be in English and contain only the visual information an image model "
             "needs - subject, medical context, visual concept, style, composition, and any safety/negative "
             "requirements - never patient-identifying details, account data, or anything about the doctor."
-            if carousel or generic or post else ""
+            if (carousel and pictures) or generic or post else ""
         )
 
         result = await self._call_tool(
@@ -1022,13 +1142,14 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 f"{audience}, in a {tone} tone, written in {language}. Include:\n" + "\n".join(lines) + spec_rule
             ),
             tool_name="submit_content_package",
+            language=language,
             description="Submit the content package for this project.",
             input_schema={"type": "object", "properties": properties, "required": list(properties)},
         )
         return ContentPackage(
             caption=result.get("caption", "") if caption else "",
             hashtags=result.get("hashtags", []) if caption else [],
-            reel_script={"beats": fit_beat_times(result["reel_script_beats"], 30)} if reel else {},
+            reel_script={"beats": fit_beat_times(result["reel_script_beats"], REEL_SECONDS)} if reel else {},
             video_script={"beats": fit_beat_times(result["video_script_beats"], video_seconds)} if script else {},
             carousel_slides=[CarouselSlide(heading=s["heading"], body=s["body"]) for s in result["carousel_slides"][:slide_count]]
             if carousel and not carousel_template else [],
@@ -1036,7 +1157,7 @@ class AnthropicContentProvider(ContentGenerationProvider):
                 _template_specs(result.get("carousel_image_specs") or [], carousel_template) if template_pictures else []
             ) if carousel_template else (
                 _panorama_specs(result["carousel_image_specs"], min(slide_count, len(result["carousel_slides"])))
-                if carousel else []
+                if carousel and pictures else []
             ),
             carousel_template_slides=parse_template_slides(carousel_template, result.get("carousel_template") or {})
             if carousel and carousel_template else [],

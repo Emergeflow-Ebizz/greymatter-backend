@@ -364,6 +364,46 @@ TEMPLATES: dict[str, CarouselTemplate] = {
                 ),
             ),
         ),
+        CarouselTemplate(
+            key="circles",
+            name="Calm Circles",
+            description="Soft grey with big blue and teal circles flowing across the slides and tall bold headlines: a cover and three tips.",
+            tier=PlanTier.PRO,
+            image_style=(
+                "soft flat illustration in sky blue (#5CB0D6) and teal (#80DFE5), simple rounded shapes, centred, on a "
+                "plain light grey (#F0F1F0) background"
+            ),
+            slides=(
+                SlideLayout(
+                    purpose="Cover: the hook in a few bold words, set very large.",
+                    fields=(
+                        Text("kicker", 26, "a short topic label, e.g. 'STRESS AND YOUR HEALTH'"),
+                        Text("title", 28, "the hook in three to five short words, e.g. 'Transform chaos into calm'"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 1: a short headline and two plain sentences.",
+                    fields=(
+                        Text("title", 22, "two or three words, e.g. 'Mindful breathing'"),
+                        Text("body", 120, "one or two plain sentences that explain the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 2: a short headline and two plain sentences.",
+                    fields=(
+                        Text("title", 22, "two or three words, e.g. 'Grounding in the present'"),
+                        Text("body", 120, "one or two plain sentences that explain the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 3: the last tip, or what to take away, as a short headline and two plain sentences.",
+                    fields=(
+                        Text("title", 22, "two or three words, e.g. 'Mindful awareness'"),
+                        Text("body", 120, "one or two plain sentences, ending on when to see a doctor if it fits"),
+                    ),
+                ),
+            ),
+        ),
     )
 }
 
@@ -480,37 +520,3 @@ def slide_image_ids(slide: dict) -> list[int]:
     """Studio images a slide shows: its background and its template picture."""
     ids = [(slide.get("background_image") or {}).get("image_id"), ((slide.get("template") or {}).get("image") or {}).get("image_id")]
     return [i for i in ids if i is not None]
-
-
-# The text of a template slide, as paths into its fields (for translation).
-def template_text_paths(fields: dict[str, Any]) -> list[tuple]:
-    paths: list[tuple] = []
-    for name in ("kicker", "title", "body", "items_label", "quote", "cta", "note"):
-        if (fields.get(name) or "").strip():
-            paths.append((name,))
-    for name in ("flow", "columns"):
-        for k, value in enumerate(fields.get(name) or []):
-            if (value or "").strip():
-                paths.append((name, k))
-    for k, item in enumerate(fields.get("items") or []):
-        for name in ("label", "title", "text", "value", "unit"):
-            if (item.get(name) or "").strip():
-                paths.append(("items", k, name))
-        for j, point in enumerate(item.get("points") or []):
-            if (point or "").strip():
-                paths.append(("items", k, "points", j))
-    return paths
-
-
-def get_path(fields: dict, path: tuple) -> Any:
-    value: Any = fields
-    for step in path:
-        value = value[step]
-    return value
-
-
-def set_path(fields: dict, path: tuple, value: Any) -> None:
-    target: Any = fields
-    for step in path[:-1]:
-        target = target[step]
-    target[path[-1]] = value

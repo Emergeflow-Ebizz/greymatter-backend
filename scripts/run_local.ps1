@@ -3,16 +3,14 @@
 # the variables below override .env for this process only.
 #
 # By default every AI provider is a mock. -RealProviders switches on the real ones (Claude
-# for content and news, FLUX via Replicate for images, Sarvam for translation) using the
-# keys in .env. Those calls cost money; the database and storage stay local either way.
+# for content, news and every language, FLUX via Replicate for images) using the keys in
+# .env. Those calls cost money; the database and storage stay local either way.
 #
 # Usage, from the repo root:
 #   powershell -ExecutionPolicy Bypass -File scripts\run_local.ps1
 #   powershell -ExecutionPolicy Bypass -File scripts\run_local.ps1 -RealProviders
-# Without Sarvam credits, let Claude write the other languages itself:
-#   powershell -ExecutionPolicy Bypass -File scripts\run_local.ps1 -RealProviders -Translation content
 
-param([switch]$RealProviders, [ValidateSet("sarvam", "content")][string]$Translation = "sarvam")
+param([switch]$RealProviders)
 
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -30,13 +28,11 @@ if ($RealProviders) {
     $env:CONTENT_PROVIDER = "anthropic"
     $env:IMAGE_PROVIDER = "replicate"
     $env:NEWS_PROVIDER = "claude"
-    $env:TRANSLATION_PROVIDER = $Translation
-    Write-Host "Real providers ON: Claude (content + news), FLUX via Replicate, translation: $Translation. These calls are billed." -ForegroundColor Yellow
+    Write-Host "Real providers ON: Claude (content + news), FLUX via Replicate. These calls are billed." -ForegroundColor Yellow
 } else {
     $env:CONTENT_PROVIDER = "mock"
     $env:IMAGE_PROVIDER = "mock"
     $env:NEWS_PROVIDER = "mock"
-    $env:TRANSLATION_PROVIDER = "content"
 }
 
 docker compose up -d --wait postgres

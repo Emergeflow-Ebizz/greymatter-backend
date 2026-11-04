@@ -325,3 +325,48 @@ async def test_the_video_script_runs_as_long_as_chosen(client: AsyncClient, db_s
 
     regenerated = await client.post(f"/api/v1/projects/{project['id']}/assets/script/regenerate", headers=auth_headers(token))
     assert next(a for a in regenerated.json()["assets"] if a["key"] == "script")["content"]["beats"][-1]["t"].endswith("-150s")
+
+
+@pytest.mark.asyncio
+async def test_a_carousel_is_written_with_the_chosen_number_of_slides(client: AsyncClient, db_session: AsyncSession, fake_storage):
+    await seed_plan_definitions(db_session)
+    body = await register_doctor(client, email="slides7@example.com")
+    headers = auth_headers(body["access_token"])
+    response = await client.post(
+        "/api/v1/projects", json={"name": "BP", "topic": "Blood pressure", "content_type": "Carousel", "slide_count": 7}, headers=headers
+    )
+    assert response.status_code == 201, response.text
+    project = response.json()
+    assert project["slide_count"] == 7
+
+    approved = await client.post(f"/api/v1/projects/{project['id']}/strategy/approve", headers=headers)
+    slides = next(a for a in approved.json()["assets"] if a["key"] == "carousel")["content"]["slides"]
+    assert len(slides) == 7  # the closing contact slide is drawn on top, not written or counted
+
+    # Regenerating keeps the count.
+    again = await client.post(f"/api/v1/projects/{project['id']}/assets/carousel/regenerate", headers=headers)
+    assert len(next(a for a in again.json()["assets"] if a["key"] == "carousel")["content"]["slides"]) == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [1, 11])
+async def test_slide_count_is_two_to_ten(client: AsyncClient, db_session: AsyncSession, count: int):
+    await seed_plan_definitions(db_session)
+    body = await register_doctor(client, email=f"slides{count}@example.com")
+    response = await client.post(
+        "/api/v1/projects", json={"name": "BP", "topic": "Blood pressure", "content_type": "Carousel", "slide_count": count},
+        headers=auth_headers(body["access_token"]),
+    )
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_slide_count_defaults_to_four_and_only_with_a_carousel(client: AsyncClient, db_session: AsyncSession):
+    await seed_plan_definitions(db_session)
+    body = await register_doctor(client, email="slidesdefault@example.com")
+    assert (await _create_project(client, body["access_token"], "Carousel"))["slide_count"] == 4
+    reel = await client.post(
+        "/api/v1/projects", json={"name": "BP", "topic": "Blood pressure", "content_type": "Reel content", "slide_count": 6},
+        headers=auth_headers(body["access_token"]),
+    )
+    assert reel.json()["slide_count"] is None

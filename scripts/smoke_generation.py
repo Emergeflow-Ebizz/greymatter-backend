@@ -7,14 +7,13 @@ registries - but never touches the database, storage, or any doctor data.
 
 Every real call spends money: one Claude request per run, plus 9 images with
 --images replicate, plus a news fetch (Claude web search or GNews) and one Claude request
-with --weekly-plan, plus a few Sarvam requests with --translation sarvam and a non-English
---language.
+with --weekly-plan. A non-English --language is written by Claude in that language directly.
 
 Usage (from the repo root, with the app's dependencies installed):
     python scripts/smoke_generation.py --topic "Blood pressure basics"
     python scripts/smoke_generation.py --topic "Reading your ECG" --image path/to/scan.png --images replicate
     python scripts/smoke_generation.py --weekly-plan --news claude --specialization Cardiology
-    python scripts/smoke_generation.py --language Hindi --translation sarvam
+    python scripts/smoke_generation.py --language Hindi
     python scripts/smoke_generation.py --content mock          # dry run, no keys needed
 """
 
@@ -39,7 +38,6 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--content", choices=["anthropic", "mock"], default="anthropic")
     parser.add_argument("--images", choices=["mock", "replicate"], default="mock")
     parser.add_argument("--news", choices=["mock", "claude", "gnews"], default="mock")
-    parser.add_argument("--translation", choices=["content", "sarvam"], default="content")
     parser.add_argument("--topic", default="Blood pressure basics")
     parser.add_argument("--content-type", default="Carousel")
     parser.add_argument("--audience", default="Patients (general)")
@@ -63,7 +61,7 @@ async def _run(args: argparse.Namespace) -> None:
     content_provider = get_content_generation_provider()
     image_provider = get_image_generation_provider()
     model = settings.anthropic_model if args.content == "anthropic" else "mock"
-    print(f"content={args.content} ({model})  images={args.images}  news={args.news}  translation={args.translation}",
+    print(f"content={args.content} ({model})  images={args.images}  news={args.news}",
           file=sys.stderr)
 
     references = []
@@ -82,7 +80,9 @@ async def _run(args: argparse.Namespace) -> None:
             {"day_index": a.day_index, "label": a.label, "source": articles[a.source_index].title} for a in plan
         ]
 
-    report["strategy"] = await content_provider.generate_strategy(args.topic, args.content_type, args.audience, args.tone)
+    report["strategy"] = await content_provider.generate_strategy(
+        args.topic, args.content_type, args.audience, args.tone, language=args.language,
+    )
     assets = await generate_project_content(
         content_provider, image_provider, args.topic, args.content_type, args.audience, args.tone, args.language,
         reference_images=references,
@@ -96,7 +96,6 @@ def main() -> None:
     os.environ["CONTENT_PROVIDER"] = args.content
     os.environ["IMAGE_PROVIDER"] = args.images
     os.environ["NEWS_PROVIDER"] = args.news
-    os.environ["TRANSLATION_PROVIDER"] = args.translation
     os.environ["STORAGE_PROVIDER"] = "local"
     try:
         asyncio.run(_run(args))

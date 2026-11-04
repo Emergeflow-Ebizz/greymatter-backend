@@ -26,6 +26,8 @@ async def update_settings(body: DoctorSettingsUpdate, doctor: CurrentDoctor, db:
     fields = body.model_dump(exclude_unset=True)
     if fields.get("preferred_languages") is not None:
         fields["preferred_languages"] = _normalize_languages(fields["preferred_languages"], doctor)
+    if fields.get("default_language") is not None:
+        fields["default_language"] = _normalize_languages([fields["default_language"]], doctor)[-1]
     if fields.get("default_content_type") is not None:
         fields["default_content_type"] = _normalize_content_type(fields["default_content_type"])
     if fields.get("brand_preferences") is not None:

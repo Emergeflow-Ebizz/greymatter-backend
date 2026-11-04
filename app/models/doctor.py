@@ -26,6 +26,9 @@ class Doctor(TimestampMixin, Base):
     photo_url: Mapped[str | None] = mapped_column(String(500))
     logo_url: Mapped[str | None] = mapped_column(String(500))
     patient_mix: Mapped[str | None] = mapped_column(String(255))
+    reception_phone: Mapped[str | None] = mapped_column(String(30))
+    reception_email: Mapped[str | None] = mapped_column(String(255))
+    """The clinic reception's contact details, for the closing slide of every carousel."""
 
     plan_tier: Mapped[PlanTier] = mapped_column(Enum(PlanTier, name="plan_tier"), default=PlanTier.FREE)
 

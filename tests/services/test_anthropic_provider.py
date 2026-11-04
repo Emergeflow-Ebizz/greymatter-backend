@@ -8,7 +8,7 @@ import httpx2
 import pytest
 
 from app.models.enums import AssetKey
-from app.services.providers.common import CarouselSlide, NewsArticle, ReferenceImage, generation_background
+from app.services.providers.common import CarouselSlide, NewsArticle, ReferenceImage, doctor_brief, generation_background
 from app.services.providers.content_generation.anthropic_provider import (
     AnthropicContentProvider,
     AnthropicGenerationError,
@@ -235,27 +235,6 @@ async def test_real_sdk_request_is_well_formed_on_the_wire():
 
 
 @pytest.mark.asyncio
-async def test_translate_content_returns_same_shape():
-    reply = {"slides": [{"heading": "रक्तचाप", "body": ""}], "caption": "कैप्शन", "hashtags": ["#BP"]}
-    client = _fake_client(_tool_response("submit_translation", reply))
-    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
-
-    result = await provider.translate_content([{"heading": "Blood pressure", "body": ""}], "Caption", ["#BP"], "Hindi")
-
-    assert result == reply
-    prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
-    assert "into Hindi" in prompt and "Blood pressure" in prompt
-
-
-@pytest.mark.asyncio
-async def test_translate_content_rejects_a_different_slide_count():
-    reply = {"slides": [{"heading": "a", "body": ""}], "caption": "c", "hashtags": []}
-    provider = AnthropicContentProvider(api_key="sk-ant-test", client=_fake_client(_tool_response("submit_translation", reply)))
-    with pytest.raises(AnthropicGenerationError, match="1 of 2"):
-        await provider.translate_content([{"heading": "a", "body": ""}, {"heading": "b", "body": ""}], "c", [], "Marathi")
-
-
-@pytest.mark.asyncio
 async def test_generate_weekly_plan_renumbers_repeated_day_indexes():
     articles = [NewsArticle(title=f"A{i}", description="d", source="s", url=f"https://x/{i}", published_at="") for i in range(3)]
     client = _fake_client(
@@ -292,9 +271,9 @@ async def test_script_prompt_carries_language_word_limit_and_background():
         background=generation_background(article="Dengue cases rise: A summary. (The Hindu)", plan="Lead with the monsoon."),
     )
 
-    kwargs = client.messages.create.await_args.kwargs
+    kwargs = client.messages.create.await_args_list[0].kwargs  # [1] is the Hindi proofread
     prompt = kwargs["messages"][0]["content"][-1]["text"]
-    assert "spoken text in Hindi" in prompt and "about 75 spoken words" in prompt
+    assert "spoken text in Hindi" in prompt and "about 130 spoken words" in prompt
     assert prompt.startswith("Background:\nThe content plan the doctor approved.")
     assert "in your own words:\nLead with the monsoon." in prompt
     assert "The news article this topic came from." in prompt and "Dengue cases rise" in prompt
@@ -303,17 +282,12 @@ async def test_script_prompt_carries_language_word_limit_and_background():
 
 
 @pytest.mark.asyncio
-async def test_carousel_prompt_carries_the_language_and_translation_keeps_the_length_rules():
+async def test_carousel_prompt_carries_the_language():
     client = _fake_client(_tool_response("submit_carousel", {"slides": [{"heading": "h", "body": "b"}], "image_specs": [{"subject": "s", "medical_context": "m", "visual_concept": "v", "style": "st", "composition": "c"}]}))
     provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
     await provider.generate_carousel_content("Dengue", "Carousel", "Patients", "Educational", 1, language="Marathi")
     prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
     assert "slide text in Marathi" in prompt and "Background" not in prompt
-
-    client = _fake_client(_tool_response("submit_translation", {"slides": [{"heading": "h", "body": "b"}], "caption": "c", "hashtags": []}))
-    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
-    await provider.translate_content([{"heading": "h", "body": "b"}], "c", [], "Marathi")
-    prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
     assert "under 60 characters" in prompt and "under 140" in prompt
 
 
@@ -369,7 +343,7 @@ async def test_package_asks_for_a_short_reel_and_a_separate_longer_video_script(
 
     kwargs = client.messages.create.await_args.kwargs
     prompt = kwargs["messages"][0]["content"][-1]["text"]
-    assert "30-second reel script" in prompt and "about 75 spoken words" in prompt
+    assert "reel script of at most 60 seconds" in prompt and "about 130 spoken words (never more than 140)" in prompt
     assert "separate 1 min 30 s video script that goes deeper than the reel" in prompt and "about 198 spoken words" in prompt
     tool = kwargs["tools"][0]["input_schema"]
     assert set(tool["required"]) == {"reel_script_beats", "video_script_beats"}
@@ -420,7 +394,8 @@ async def test_content_ideas_carry_the_choices_and_the_refine_description():
 
     prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
     assert "Suggest 5 ideas for a Reassuring Carousel about 'Diabetes', aimed at Adults 40+" in prompt
-    assert "written in Hindi later" in prompt
+    assert "content will be written in Hindi" in prompt and "written natively in Hindi" in prompt
+    assert "In English" not in prompt and "later" not in prompt
     assert '"Focus on festival sweets"' in prompt and "Every idea must follow it" in prompt
     assert "- Old idea A\n- Old idea B" in prompt and "don't repeat them" in prompt
     assert "never 'Did you know'" in prompt  # the hook rules
@@ -542,16 +517,6 @@ async def test_one_slides_new_picture_fits_its_words_and_box():
 
 
 @pytest.mark.asyncio
-async def test_short_texts_translate_one_for_one():
-    client = _fake_client(_tool_response("submit_translations", {"translations": ["a", "b"]}))
-    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
-    assert await provider.translate_texts(["x", "y"], "Hindi") == ["a", "b"]
-    with pytest.raises(AnthropicGenerationError, match="1 of 2 translations"):
-        client.messages.create = AsyncMock(return_value=_tool_response("submit_translations", {"translations": ["a"]}))
-        await provider.translate_texts(["x", "y"], "Hindi")
-
-
-@pytest.mark.asyncio
 async def test_a_trend_series_asks_for_seven_angles_on_the_story():
     days = [{"topic": f"Topic {i}", "label": f"Angle {i}"} for i in range(8)]
     client = _fake_client(_tool_response("submit_series", {"days": days}))
@@ -560,9 +525,24 @@ async def test_a_trend_series_asks_for_seven_angles_on_the_story():
     series = await provider.generate_topic_series("Heart attacks in under-40s", "A review of cardiac registries.", "Cardiology")
 
     prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
-    assert "7-day content series" in prompt and "Heart attacks in under-40s: A review of cardiac registries." in prompt
-    assert "day 1 explains the news itself" in prompt and "no statistics" in prompt
+    assert "7-day patient-education series" in prompt and "Heart attacks in under-40s: A review of cardiac registries." in prompt
+    assert "medical topic, never news" in prompt and "explains the news" not in prompt and "no statistics" in prompt
     assert [d["topic"] for d in series] == [f"Topic {i}" for i in range(7)]
+
+
+@pytest.mark.asyncio
+async def test_topic_lists_are_written_natively_in_the_doctors_language():
+    days = [{"topic": f"Topic {i}", "label": f"Angle {i}"} for i in range(7)]
+    client = _fake_client(_tool_response("submit_series", {"days": days}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    await provider.generate_topic_series("Dengue after the monsoon", "", "General medicine", language="Marathi")
+    marathi = client.messages.create.await_args_list[0].kwargs["messages"][0]["content"][-1]["text"]
+    await provider.generate_topic_series("Dengue after the monsoon", "", "General medicine")
+    english = client.messages.create.await_args_list[-1].kwargs["messages"][0]["content"][-1]["text"]
+
+    assert "natively in Marathi" in marathi and "not translated from English" in marathi
+    assert "natively in" not in english
 
 
 @pytest.mark.asyncio
@@ -658,3 +638,168 @@ async def test_an_audience_or_tone_the_apps_dont_list_still_steers_the_copy():
     text = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
     assert "Audience - New mothers: New mothers: write for exactly these readers" in text
     assert "Tone - Reassuring: A Reassuring tone: let it shape" in text
+
+
+@pytest.mark.asyncio
+async def test_a_reel_is_fitted_to_one_minute_at_most():
+    beats = [{"t": "0-5s", "label": "Hook", "text": "a"}, {"t": "5-30s", "label": "CTA", "text": "b"}]
+    client = _fake_client(_tool_response("submit_script", {"beats": beats}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    script = await provider.generate_video_script("BP", "Educational", length="reel")
+
+    prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
+    assert "60-second (at most)" in prompt and "about 130 spoken words (never more than 140)" in prompt
+    assert [b["t"] for b in script["beats"]] == ["0-10s", "10-60s"]
+
+
+@pytest.mark.asyncio
+async def test_the_strategy_is_written_in_the_chosen_language():
+    client = _fake_client(_tool_response("submit_strategy", {"strategy": "योजना"}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+    assert await provider.generate_strategy("BP", "Carousel", "Patients", "Educational", language="Hindi") == "योजना"
+    prompt = client.messages.create.await_args_list[0].kwargs["messages"][0]["content"][-1]["text"]
+    assert "aimed at Patients, in Hindi" in prompt
+
+
+@pytest.mark.asyncio
+async def test_the_doctors_practice_and_place_reach_the_prompt_but_not_by_name():
+    client = _fake_client(_tool_response("submit_caption", {"caption": "Hi", "hashtags": ["#BP"]}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+    doctor = doctor_brief(
+        "Cardiology", "Heart failure", "MD", "Heart Care Clinic", "12 MG Road, Kothrud, Pune 411038", "Mostly over 60",
+    )
+
+    await provider.generate_caption("BP", "English", background=generation_background(plan="Plan.", doctor=doctor))
+
+    prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
+    assert "Practice: Cardiology, Heart failure (MD)" in prompt
+    assert "Clinic: Heart Care Clinic, Kothrud, Pune" in prompt and "411038" not in prompt and "MG Road" not in prompt
+    assert "Patients they mostly see: Mostly over 60" in prompt
+    assert "don't name the doctor, the clinic or its address" in prompt
+    assert prompt.index("The doctor this content goes out under") < prompt.index("The content plan the doctor approved")
+
+
+@pytest.mark.asyncio
+async def test_a_words_only_package_asks_for_no_pictures():
+    reply = {"carousel_slides": [{"heading": "h", "body": "b"}], "caption": "c", "hashtags": ["#BP"]}
+    client = _fake_client(_tool_response("submit_content_package", reply))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    package = await provider.generate_content_package(
+        topic="BP", content_type="Carousel", audience="Patients", tone="Educational", language="Hindi",
+        slide_count=1, parts={AssetKey.CAROUSEL, AssetKey.CAPTION}, pictures=False,
+    )
+
+    kwargs = client.messages.create.await_args.kwargs
+    assert set(kwargs["tools"][0]["input_schema"]["required"]) == {"carousel_slides", "caption", "hashtags"}
+    assert "panorama" not in kwargs["messages"][0]["content"][-1]["text"]
+    assert package.carousel_slides[0].heading == "h" and package.carousel_image_specs == []
+
+
+@pytest.mark.asyncio
+async def test_a_weekly_plan_day_gets_a_medical_topic_not_the_headline():
+    articles = [NewsArticle(title="Dengue cases surge in Mumbai", description="d", source="s", url="u", published_at="p")]
+    client = _fake_client(_tool_response("submit_weekly_plan", {"days": [
+        {"day_index": 0, "source_index": 0, "topic": "Dengue: warning signs that need a doctor", "label": "Dengue"},
+    ]}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    [day] = await provider.generate_weekly_plan(articles, "General medicine", day_count=1)
+
+    kwargs = client.messages.create.await_args.kwargs
+    assert "topic" in kwargs["tools"][0]["input_schema"]["properties"]["days"]["items"]["required"]
+    assert "must not read like news" in kwargs["messages"][0]["content"][-1]["text"]
+    assert day.topic == "Dengue: warning signs that need a doctor" and day.source_index == 0
+
+
+def _two_step_client(first, second) -> MagicMock:
+    client = MagicMock()
+    client.messages.create = AsyncMock(side_effect=[first, second])
+    return client
+
+
+@pytest.mark.asyncio
+async def test_hindi_copy_is_proofread_by_a_second_request():
+    draft = {"caption": "आपका बीपी रोज नापे", "hashtags": ["#स्वास्थ्य"]}
+    client = _two_step_client(
+        _tool_response("submit_caption", draft),
+        _tool_response("submit_proofread", {"lines": ["अपना बीपी रोज़ नापें।"]}),
+    )
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    result = await provider.generate_caption("BP", "Hindi")
+
+    assert client.messages.create.await_count == 2
+    proofread = client.messages.create.await_args.kwargs
+    assert [t["name"] for t in proofread["tools"]] == ["submit_proofread"]
+    sent = proofread["messages"][0]["content"][-1]["text"]
+    assert "Hindi copy editor" in sent and '["आपका बीपी रोज नापे"]' in sent and "#स्वास्थ्य" not in sent
+    assert result == {"caption": "अपना बीपी रोज़ नापें।", "hashtags": ["#स्वास्थ्य"]}
+
+
+@pytest.mark.asyncio
+async def test_a_proofread_that_loses_lines_keeps_the_first_draft():
+    beats = [{"t": "0-5s", "label": "Hook", "text": "तुमचा ताप"}, {"t": "5-10s", "label": "CTA", "text": "डॉक्टरांना भेटा"}]
+    client = _two_step_client(
+        _tool_response("submit_script", {"beats": beats}),
+        _tool_response("submit_proofread", {"lines": ["फक्त एक ओळ"]}),
+    )
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    result = await provider.generate_video_script("Fever", "Educational", language="Marathi")
+
+    assert [b["text"] for b in result["beats"]] == ["तुमचा ताप", "डॉक्टरांना भेटा"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_proofread_keeps_the_first_draft():
+    client = _two_step_client(
+        _tool_response("submit_caption", {"caption": "तुमचा ताप", "hashtags": []}),
+        _tool_response("something_else", {}),
+    )
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    assert (await provider.generate_caption("Fever", "Marathi"))["caption"] == "तुमचा ताप"
+
+
+@pytest.mark.asyncio
+async def test_english_copy_and_image_specs_are_never_proofread():
+    package = {**_PACKAGE_INPUT, "carousel_image_specs": [{**_PACKAGE_INPUT["carousel_image_specs"][0], "subject": "ताप"}]}
+    client = _fake_client(_tool_response("submit_content_package", package))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+    await provider.generate_content_package(
+        topic="BP", content_type="Carousel", audience="Patients", tone="Educational", language="Hindi",
+        slide_count=1, parts={AssetKey.CAROUSEL},
+    )
+    # The only Devanagari is inside an image spec, which stays as the image model's English brief.
+    assert client.messages.create.await_count == 1
+
+    client = _fake_client(_tool_response("submit_caption", {"caption": "Know your numbers.", "hashtags": ["#BP"]}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+    await provider.generate_caption("BP", "English")
+    assert client.messages.create.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_caption_works_the_doctors_keywords_in_and_keeps_them_english():
+    client = _fake_client(_tool_response("submit_caption", {"caption": "x", "hashtags": []}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    await provider.generate_caption("Blood pressure basics", "English", keywords=["Cardiologist in Pune", "Heart clinic Baner"])
+    prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
+    assert '"Cardiologist in Pune"; "Heart clinic Baner"' in prompt
+    assert "reads naturally" in prompt and "never a list of keywords" in prompt
+    assert "don't translate" not in prompt  # an English caption needs no such note
+
+    await provider.generate_caption("Blood pressure basics", "Marathi", keywords=["Cardiologist in Pune"])
+    prompt = client.messages.create.await_args_list[1].kwargs["messages"][0]["content"][-1]["text"]
+    assert "in English and in Latin letters, inside the Marathi sentences" in prompt
+
+
+@pytest.mark.asyncio
+async def test_caption_without_keywords_has_no_keyword_note():
+    client = _fake_client(_tool_response("submit_caption", {"caption": "x", "hashtags": []}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+    await provider.generate_caption("Blood pressure basics", "English")
+    assert "searching for these phrases" not in client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]

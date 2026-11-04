@@ -22,6 +22,8 @@ class UsageOut(BaseModel):
     images_limit: int
     credits_percent: float
     images_percent: float
+    beta: bool = False
+    """Plans and billing are off for beta testing: no limits apply and upgrading is refused."""
 
 
 class CheckoutRequest(BaseModel):

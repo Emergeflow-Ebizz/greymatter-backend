@@ -1,10 +1,11 @@
+import json
 from datetime import datetime
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_serializer, model_validator
 
 from app.models.enums import AssetKey, AssetStatus, ContentType, Language, ProjectStatus
-from app.services.providers.common import MAX_VIDEO_SECONDS, MIN_VIDEO_SECONDS
+from app.services.providers.common import MAX_CAROUSEL_SLIDES, MAX_VIDEO_SECONDS, MIN_CAROUSEL_SLIDES, MIN_VIDEO_SECONDS
 from app.services.providers.storage.registry import get_storage_provider
 
 
@@ -53,6 +54,35 @@ class ProjectCreate(ContentChoice):
     Without one (the mobile app), the strategy is written for the topic as before."""
     video_seconds: int | None = Field(default=None, ge=MIN_VIDEO_SECONDS, le=MAX_VIDEO_SECONDS)
     """How long the video script runs (Video script or All); kept only when there is one."""
+    slide_count: int | None = Field(default=None, ge=MIN_CAROUSEL_SLIDES, le=MAX_CAROUSEL_SLIDES)
+    """How many slides the carousel has, not counting the closing contact slide; kept only for
+    a plain carousel (a designed template has its own four)."""
+    draft_id: int | None = None
+    """The draft saved while the doctor was on the create page: it becomes this project."""
+
+
+DraftStep = Literal["details", "ideas"]
+MAX_DRAFT_STATE_CHARS = 60_000
+
+
+class ProjectDraftSave(BaseModel):
+    """The create page as the doctor left it, saved as they go. Lenient (a half-filled form
+    is fine): only what the projects list shows is checked."""
+
+    step: DraftStep = "details"
+    topic: str = Field(default="", max_length=500)
+    content_types: list[ContentType] = Field(default_factory=list, max_length=len(ContentType))
+    language: Language = Language.ENGLISH
+    audience: str = Field(default="Patients (general)", max_length=255)
+    tone: str = Field(default="Educational", max_length=100)
+    state: dict = Field(default_factory=dict)
+    """The page's own state to restore (form, ideas, the one picked, refine notes)."""
+
+    @model_validator(mode="after")
+    def _small_state(self) -> "ProjectDraftSave":
+        if len(json.dumps(self.state, ensure_ascii=False)) > MAX_DRAFT_STATE_CHARS:
+            raise ValueError("The draft is too large to save.")
+        return self
 
 
 class ProjectIdeasRequest(ContentChoice):
@@ -101,6 +131,15 @@ class AssetOut(BaseModel):
     content: dict | None
     file_url: str | None
 
+    @field_serializer("content")
+    def _loadable_urls(self, content: dict | None) -> dict | None:
+        """Generated images (post, images) as URLs the client can load: signed per read on a
+        private S3 bucket, never stored. A copy, so the saved content is left alone."""
+        if not content or not isinstance(content.get("urls"), list):
+            return content
+        storage = get_storage_provider()
+        return {**content, "urls": [storage.display_url_for(u) if isinstance(u, str) else u for u in content["urls"]]}
+
 
 class ReferenceImageOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
@@ -132,6 +171,7 @@ class ProjectOut(BaseModel):
     audience: str
     tone: str
     video_seconds: int | None = None
+    slide_count: int | None = None
     status: ProjectStatus
     template_id: int | None = None
     template_layout: str | None = None
@@ -139,10 +179,24 @@ class ProjectOut(BaseModel):
     strategy_text: str | None
     strategy_approved: bool
     reviewed: bool
+    approval_comment: str | None = None
+    """The doctor's change request from the email approval, until it is sent again."""
+    approval_requested_at: datetime | None = None
+    """When it was last sent to the doctor for approval by email."""
+    approval_sent_to: str | None = None
+    """Where the pending approval email went; null unless the project is Awaiting Approval."""
+    draft_state: dict | None = None
+    """The create page as the doctor left it, while the project is still being set up."""
     created_at: datetime
     updated_at: datetime
     assets: list[AssetOut] = []
     reference_images: list[ReferenceImageOut] = []
+
+    @model_validator(mode="after")
+    def _sent_to_only_while_waiting(self) -> "ProjectOut":
+        if self.status != ProjectStatus.AWAITING_APPROVAL:
+            self.approval_sent_to = None
+        return self
 
 
 class ProjectListOut(BaseModel):
@@ -156,6 +210,13 @@ class ProjectListOut(BaseModel):
     language: Language
     status: ProjectStatus
     updated_at: datetime
+    draft_state: dict | None = Field(default=None, exclude=True)
+
+    @computed_field
+    @property
+    def draft_step(self) -> str | None:
+        """Where the doctor left the create page ("details" or "ideas"), else null."""
+        return (self.draft_state or {}).get("step") if self.draft_state is not None else None
 
 
 class ProjectUpdate(BaseModel):

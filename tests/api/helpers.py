@@ -118,6 +118,10 @@ class FakeStorageProvider:
     def get_display_url(self, key: str) -> str:
         return f"https://fake.test/presigned/{key}"
 
+    def display_url_for(self, url: str) -> str:
+        prefix = "https://fake.test/"
+        return self.get_display_url(url[len(prefix):]) if url.startswith(prefix) else url
+
 
 @pytest.fixture
 def fake_storage():

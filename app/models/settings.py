@@ -18,6 +18,9 @@ class DoctorSettings(TimestampMixin, Base):
     doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id", ondelete="CASCADE"), unique=True)
 
     preferred_languages: Mapped[list[str]] = mapped_column(JSON, default=lambda: ["English"])
+    # The language last picked on the create page: the next create page starts on it, and
+    # weekly-plan and trending ideas are written in it.
+    default_language: Mapped[str] = mapped_column(String(20), default="English", server_default="English")
 
     default_content_type: Mapped[str] = mapped_column(String(50), default="Carousel")
     default_tone: Mapped[str] = mapped_column(String(50), default="Educational")

@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from app.api.v1.endpoints import (
+    approvals,
     auth,
     notifications,
     plans,
@@ -24,3 +25,4 @@ api_router.include_router(trending.router)
 api_router.include_router(notifications.router)
 api_router.include_router(settings.router)
 api_router.include_router(studio.router)
+api_router.include_router(approvals.router)

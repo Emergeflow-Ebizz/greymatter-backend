@@ -82,24 +82,6 @@ def check_replicate(token: str) -> None:
         print(f"  FAILED ({status}): {body[:300]}")
 
 
-def check_sarvam(key: str) -> None:
-    print(f"\nSarvam ({mask(key)})")
-    status, body = request(
-        "POST",
-        "https://api.sarvam.ai/translate",
-        {"api-subscription-key": key, "content-type": "application/json"},
-        {"input": "Check your blood pressure.", "source_language_code": "en-IN", "target_language_code": "hi-IN",
-         "model": "sarvam-translate:v1", "mode": "formal", "numerals_format": "international"},
-    )
-    if status == 200:
-        try:
-            print(f"  OK (200) - translated: {json.loads(body)['translated_text']!r}")
-        except (json.JSONDecodeError, KeyError):
-            print(f"  OK (200) but response shape unexpected: {body[:300]}")
-    else:
-        print(f"  FAILED ({status}): {body[:300]}")
-
-
 def check_gnews(key: str) -> None:
     print(f"\nGNews ({mask(key)})")
     status, body = request("GET", f"https://gnews.io/api/v4/top-headlines?category=health&lang=en&max=1&apikey={key}", {})
@@ -119,7 +101,6 @@ def main() -> None:
     checks = {
         "ANTHROPIC_API_KEY": lambda key: check_anthropic(key, anthropic_model),
         "REPLICATE_API_TOKEN": check_replicate,
-        "SARVAM_API_KEY": check_sarvam,
         "GNEWS_API_KEY": check_gnews,
     }
     ran_any = False

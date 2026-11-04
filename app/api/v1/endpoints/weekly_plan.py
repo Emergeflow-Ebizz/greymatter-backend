@@ -11,9 +11,11 @@ from app.models.enums import DayStatus, SpendAction
 from app.models.trending import TrendingTopic
 from app.models.weekly_plan import WeeklyPlan, WeeklyPlanDay
 from app.schemas.weekly_plan import MoveDayRequest, PlannedDayOut, TrendingAddedOut, WeeklyPlanOut
+from app.services.content_language import content_language
 from app.services.providers.content_generation.registry import get_content_generation_provider
 from app.services.providers.news.registry import get_news_provider
 from app.services.usage_service import spend
+from app.services.locks import advisory_xact_lock
 
 router = APIRouter(prefix="/weekly-plan", tags=["weekly-plan"])
 
@@ -44,6 +46,7 @@ async def _get_plan_with_days(db: DbSession, plan_id: int) -> WeeklyPlan:
 
 # Namespace for the per-doctor advisory lock taken while a week's plan is built.
 _PLAN_BUILD_LOCK = 7301
+_PLAN_BUSY = "Your week is still being prepared. Try again in a moment."
 
 
 async def _find_plan(db: DbSession, doctor_id: int, week_start: date) -> WeeklyPlan | None:
@@ -64,7 +67,7 @@ async def _get_or_build_current_plan(db: DbSession, doctor: Doctor) -> WeeklyPla
     # A new doctor's first screens ask for the plan several times at once. Only one
     # request builds it (one paid news fetch); the others wait here, then read it. The
     # lock is released when the build commits or the request's transaction ends.
-    await db.execute(select(func.pg_advisory_xact_lock(_PLAN_BUILD_LOCK, doctor.id)))
+    await advisory_xact_lock(db, _PLAN_BUILD_LOCK, doctor.id, _PLAN_BUSY)
     plan = await _find_plan(db, doctor.id, week_start)
     if plan is None:
         plan = await _discover_and_build_plan(db, doctor, week_start)
@@ -130,7 +133,7 @@ async def add_trending_topic(trending_id: int, doctor: CurrentDoctor, db: DbSess
 
     current = await _get_or_build_current_plan(db, doctor)  # commits a first-time build on its own
     # One plan change at a time for this doctor (a second click waits, then sees it planned).
-    await db.execute(select(func.pg_advisory_xact_lock(_PLAN_BUILD_LOCK, doctor.id)))
+    await advisory_xact_lock(db, _PLAN_BUILD_LOCK, doctor.id, _PLAN_BUSY)
     today = _today()
 
     # Walk forward from today, week by week: this topic's series if it's there already,
@@ -172,6 +175,7 @@ async def add_trending_topic(trending_id: int, doctor: CurrentDoctor, db: DbSess
         raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.message) from exc
     series = await get_content_generation_provider().generate_topic_series(
         trending.topic, trending.description or "", doctor.specialization or "General practice", count=SERIES_LENGTH,
+        language=await content_language(db, doctor),
     )
 
     placed: list[tuple[WeeklyPlan, WeeklyPlanDay]] = []
@@ -223,7 +227,9 @@ async def _discover_and_build_plan(
     articles = await news_provider.fetch_health_topics(specialization, count=10)
 
     content_provider = get_content_generation_provider()
-    assignments = await content_provider.generate_weekly_plan(articles, specialization, day_count=len(_DAY_LABELS))
+    assignments = await content_provider.generate_weekly_plan(
+        articles, specialization, day_count=len(_DAY_LABELS), language=await content_language(db, doctor)
+    )
 
     if plan is None:
         plan = WeeklyPlan(doctor_id=doctor.id, week_start=week_start)
@@ -240,7 +246,7 @@ async def _discover_and_build_plan(
             WeeklyPlanDay(
                 plan_id=plan.id,
                 day_index=day_index,
-                topic=article.title,
+                topic=assignment.topic or article.title,
                 label=assignment.label,
                 source_title=article.title,
                 source_description=article.description,
@@ -270,7 +276,9 @@ async def regenerate_day(day_id: int, doctor: CurrentDoctor, db: DbSession) -> W
         raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.message) from exc
 
     provider = get_content_generation_provider()
-    [idea] = await provider.generate_ideas(doctor.specialization or "General practice", 1)
+    [idea] = await provider.generate_ideas(
+        doctor.specialization or "General practice", 1, language=await content_language(db, doctor)
+    )
     day.topic, day.label, day.status = idea["topic"], idea["label"], DayStatus.SUGGESTED
     # The new idea has no source article, and any project belonged to the old idea - leave
     # neither attached, or clients show the old article under the new topic and a project

@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 from fastapi import APIRouter
 from sqlalchemy import func, select
@@ -7,9 +7,11 @@ from app.api.v1.endpoints import weekly_plan
 from app.core.deps import CurrentDoctor, DbSession
 from app.models.doctor import Doctor
 from app.models.trending import TrendingTopic
+from app.models.weekly_plan import WeeklyPlan, WeeklyPlanDay
 from app.schemas.trending import TrendingTopicOut
 from app.services.providers.common import NewsArticle
 from app.services.providers.news.registry import get_news_provider
+from app.services.locks import advisory_xact_lock
 
 router = APIRouter(prefix="/trending", tags=["trending"])
 
@@ -34,6 +36,27 @@ async def _doctors_trends(db: DbSession, doctor_id: int, week_start: date) -> li
     return list(result.scalars().all())
 
 
+async def _out(db: DbSession, doctor_id: int, week_start: date, topics: list[TrendingTopic]) -> list[TrendingTopicOut]:
+    """The topics in rank order, the first one flagged hot, and each marked selected when
+    a day of this doctor's current or next week plan was planned from it."""
+    result = await db.execute(
+        select(WeeklyPlanDay.trend_id)
+        .join(WeeklyPlan, WeeklyPlan.id == WeeklyPlanDay.plan_id)
+        .where(
+            WeeklyPlan.doctor_id == doctor_id,
+            WeeklyPlan.week_start.in_([week_start, week_start + timedelta(days=7)]),
+            WeeklyPlanDay.trend_id.is_not(None),
+        )
+    )
+    planned = set(result.scalars().all())
+    out = []
+    for index, topic in enumerate(topics):
+        item = TrendingTopicOut.model_validate(topic)
+        item.rank, item.hot, item.selected = index, index == 0, topic.id in planned
+        out.append(item)
+    return out
+
+
 @router.get("", response_model=list[TrendingTopicOut])
 async def list_trending(doctor: CurrentDoctor, db: DbSession) -> list[TrendingTopicOut]:
     """This week's trending topics for this doctor alone: real news in their specialty,
@@ -42,15 +65,17 @@ async def list_trending(doctor: CurrentDoctor, db: DbSession) -> list[TrendingTo
     week_start = weekly_plan._current_week_start()
     topics = await _doctors_trends(db, doctor.id, week_start)
     if topics:
-        return [TrendingTopicOut.model_validate(t) for t in topics]
+        return await _out(db, doctor.id, week_start, topics)
 
     specialization = doctor.specialization or "General practice"
     # Doctors of one specialty are served one at a time, so each sees what the others got
     # (and an open dialog asked for twice fetches once). Released when the request ends.
-    await db.execute(select(func.pg_advisory_xact_lock(_TRENDING_LOCK, func.hashtext(specialization.lower()))))
+    await advisory_xact_lock(
+        db, _TRENDING_LOCK, func.hashtext(specialization.lower()), "Trending topics are still being found. Try again in a moment."
+    )
     topics = await _doctors_trends(db, doctor.id, week_start)
     if topics:
-        return [TrendingTopicOut.model_validate(t) for t in topics]
+        return await _out(db, doctor.id, week_start, topics)
 
     result = await db.execute(
         select(TrendingTopic)
@@ -86,4 +111,4 @@ async def list_trending(doctor: CurrentDoctor, db: DbSession) -> list[TrendingTo
             source_name=article.source[:255] or None, published_at=article.published_at[:64] or None,
         ))
     await db.commit()
-    return [TrendingTopicOut.model_validate(t) for t in await _doctors_trends(db, doctor.id, week_start)]
+    return await _out(db, doctor.id, week_start, await _doctors_trends(db, doctor.id, week_start))

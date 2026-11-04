@@ -47,6 +47,7 @@ class DoctorSettingsOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     preferred_languages: list[str]
+    default_language: str
     default_content_type: str
     default_tone: str
     always_append_citations: bool
@@ -57,6 +58,7 @@ class DoctorSettingsOut(BaseModel):
 
 class DoctorSettingsUpdate(BaseModel):
     preferred_languages: list[str] | None = None
+    default_language: str | None = None
     default_content_type: str | None = None
     default_tone: str | None = None
     always_append_citations: bool | None = None

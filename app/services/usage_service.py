@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.exceptions import PlanUpgradeRequiredError, QuotaExceededError
 from app.models.doctor import Doctor
 from app.models.enums import PlanTier, SpendAction
@@ -30,8 +31,13 @@ async def get_plan_definition(db: AsyncSession, tier: PlanTier) -> PlanDefinitio
     return plan
 
 
+def plan_allows(doctor: Doctor, tier: PlanTier) -> bool:
+    """Whether the doctor's plan includes a feature of `tier` (always, during the beta)."""
+    return settings.beta_mode or _TIER_RANK[doctor.plan_tier] >= _TIER_RANK[tier]
+
+
 def require_tier(doctor: Doctor, required_tier: PlanTier, feature_name: str) -> None:
-    if _TIER_RANK[doctor.plan_tier] < _TIER_RANK[required_tier]:
+    if not plan_allows(doctor, required_tier):
         raise PlanUpgradeRequiredError(
             f"'{feature_name}' needs a {required_tier.value} plan.", required_tier=required_tier.value
         )
@@ -48,9 +54,11 @@ async def spend(
     plan = await get_plan_definition(db, doctor.plan_tier)
     quota = await get_or_create_quota(db, doctor.id)
 
-    if quota.credits_used + credits > plan.monthly_credits:
+    if settings.beta_mode:
+        pass  # no limits during the beta; what was used is still recorded below
+    elif quota.credits_used + credits > plan.monthly_credits:
         raise QuotaExceededError("Monthly credit limit reached - upgrade to continue.")
-    if quota.images_used + images > plan.monthly_images:
+    elif quota.images_used + images > plan.monthly_images:
         raise QuotaExceededError("Monthly image limit reached - upgrade to continue.")
 
     quota.credits_used += credits

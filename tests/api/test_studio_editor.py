@@ -76,7 +76,7 @@ async def test_workspace_has_editor_defaults(client: AsyncClient, db_session: As
     assert font in STUDIO_FONTS
     assert ws["design"] == {
         "background": {"kind": "template"}, "text_color": "auto", "font_size": 27,
-        "photo_position": "bl", "logo_position": "br",
+        "photo_position": "bl", "logo_position": "br", "closing_slide": True, "closing_cta": None,
     }
     again = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
     assert again["design"]["font_family"] == font
@@ -118,7 +118,7 @@ async def test_save_persists_slides_caption_and_design_together(client: AsyncCli
     design = {
         "background": {"kind": "gradient", "from_color": "#0D519B", "to_color": "#78B833", "angle": 160},
         "text_color": "#FFFFFF", "font_family": "Manrope", "font_size": 32,
-        "photo_position": "br", "logo_position": "tr",
+        "photo_position": "br", "logo_position": "tr", "closing_slide": False, "closing_cta": "Call the clinic today",
     }
     response = await client.put(
         f"/api/v1/studio/projects/{project_id}",
@@ -212,7 +212,7 @@ async def test_language_variants_need_pro(client: AsyncClient, db_session: Async
 
 
 @pytest.mark.asyncio
-async def test_hindi_variant_is_translated_and_edited_independently(client: AsyncClient, db_session: AsyncSession):
+async def test_hindi_variant_is_written_in_hindi_and_edited_independently(client: AsyncClient, db_session: AsyncSession):
     headers, project_id, body = await _studio(client, db_session, "variant@example.com")
     doctor_id = body["doctor"]["id"]
     await _set_tier(db_session, doctor_id, PlanTier.PRO)
@@ -223,7 +223,7 @@ async def test_hindi_variant_is_translated_and_edited_independently(client: Asyn
     ws = created.json()
     english, hindi = ws["content"]["English"], ws["content"]["Hindi"]
     assert len(hindi["slides"]) == len(english["slides"])
-    assert all(h["heading"].startswith("[Hindi] ") for h in hindi["slides"])  # mock translation
+    assert all(h["heading"].startswith("[Hindi] ") for h in hindi["slides"])  # written in Hindi (the mock tags it)
     assert [h.get("image_url") for h in hindi["slides"]] == [e.get("image_url") for e in english["slides"]]
     assert next(v for v in ws["variants"] if v["language"] == "Hindi")["exists"] is True
     await db_session.commit()
@@ -374,7 +374,7 @@ async def test_background_image_in_use_cannot_be_deleted(
     slides[2]["background_image"] = {"image_id": image_id}
     await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws, slides=slides), headers=headers)
 
-    # A translation keeps the background, so the Hindi slide uses it too.
+    # A language version keeps the background, so the Hindi slide uses it too.
     hindi = await client.post(f"/api/v1/studio/projects/{project_id}/variants", json={"language": "Hindi"}, headers=headers)
     assert hindi.json()["content"]["Hindi"]["slides"][2]["background_image"]["image_id"] == image_id
 
@@ -427,3 +427,145 @@ async def test_text_box_size_and_style_are_saved_per_slide(client: AsyncClient, 
     slides[0]["layout"] = {"x": 5, "y": 5}
     legacy = await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws, slides=slides), headers=headers)
     assert legacy.json()["content"]["English"]["slides"][0]["layout"] == {"x": 5, "y": 5, "w": None, "scale": 1}
+
+
+_ELEMENTS = {
+    "badge": {"dx": 12.5, "dy": -4, "scale": 1.4, "hidden": False, "color": "#0E9F9A", "text": "New"},
+    "dots_2": {"dx": 0, "dy": 0, "scale": 1, "hidden": True, "color": None, "text": None},
+}
+
+
+@pytest.mark.asyncio
+async def test_moved_elements_and_the_closing_slide_round_trip(client: AsyncClient, db_session: AsyncSession):
+    headers, project_id, body = await _studio(client, db_session, "elements@example.com")
+    await _set_tier(db_session, body["doctor"]["id"], PlanTier.PRO)
+    ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
+    slides = ws["content"]["English"]["slides"]
+    assert slides[0]["elements"] == {} and ws["design"]["closing_slide"] is True and ws["design"]["closing_cta"] is None
+
+    slides[0]["elements"] = _ELEMENTS
+    design = {**ws["design"], "closing_cta": "Call us to book a visit"}
+    saved = await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws, slides=slides, design=design),
+                             headers=headers)
+    assert saved.status_code == 200, saved.text
+    again = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
+    assert again["content"]["English"]["slides"][0]["elements"] == _ELEMENTS
+    assert again["design"]["closing_cta"] == "Call us to book a visit"
+    # The closing slide is drawn by the clients, never stored as a slide.
+    assert len(again["content"]["English"]["slides"]) == len(slides)
+
+    # A language version keeps each slide's moved elements.
+    hindi = await client.post(f"/api/v1/studio/projects/{project_id}/variants", json={"language": "Hindi"}, headers=headers)
+    assert hindi.status_code == 200, hindi.text
+    assert hindi.json()["content"]["Hindi"]["slides"][0]["elements"] == _ELEMENTS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elements", [
+    {"Badge": {}},  # keys are lower-case
+    {"x" * 41: {}},
+    {f"e{i}": {} for i in range(61)},
+    {"badge": {"dx": 101}},
+    {"badge": {"scale": 0.2}},
+    {"badge": {"color": "teal"}},
+    {"badge": {"text": "x" * 301}},
+])
+async def test_bad_elements_are_refused(client: AsyncClient, db_session: AsyncSession, elements: dict):
+    headers, project_id, _ = await _studio(client, db_session, "badelements@example.com")
+    ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
+    slides = ws["content"]["English"]["slides"]
+    slides[0]["elements"] = elements
+    response = await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws, slides=slides), headers=headers)
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_closing_call_to_action_has_a_length_limit(client: AsyncClient, db_session: AsyncSession):
+    headers, project_id, _ = await _studio(client, db_session, "closingcta@example.com")
+    ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
+    design = {**ws["design"], "closing_cta": "x" * 121}
+    response = await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws, design=design), headers=headers)
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_a_language_version_is_written_in_that_language_not_translated(client: AsyncClient, db_session: AsyncSession):
+    from unittest.mock import patch
+
+    from app.services.providers.content_generation.mock_provider import MockContentGenerationProvider
+
+    class _Recorder(MockContentGenerationProvider):
+        calls: list[dict] = []
+
+        async def generate_content_package(self, topic, content_type, audience, tone, language, *args, **kwargs):
+            self.calls.append({"language": language, **kwargs})
+            return await super().generate_content_package(topic, content_type, audience, tone, language, *args, **kwargs)
+
+    headers, project_id, body = await _studio(client, db_session, "native@example.com")
+    await _set_tier(db_session, body["doctor"]["id"], PlanTier.PRO)
+    ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
+    english = ws["content"]["English"]["slides"]
+    recorder = _Recorder()
+    with patch("app.api.v1.endpoints.studio.get_content_generation_provider", return_value=recorder):
+        created = await client.post(f"/api/v1/studio/projects/{project_id}/variants", json={"language": "Marathi"},
+                                    headers=headers)
+    assert created.status_code == 200, created.text
+
+    # One content-model call, asked for Marathi from the start, with the same number of slides
+    # and the English carousel as the story to tell.
+    [call] = recorder.calls
+    assert call["language"] == "Marathi" and call["slide_count"] == len(english) and call["pictures"] is False
+    assert {k.value for k in call["parts"]} == {"carousel", "caption"}
+    assert "Write the Marathi version natively in Marathi" in call["background"]
+    assert english[0]["heading"] in call["background"]
+    marathi = created.json()["content"]["Marathi"]
+    assert len(marathi["slides"]) == len(english)
+    assert all(s["heading"].startswith("[Marathi] ") for s in marathi["slides"])
+    assert [s.get("background_image") for s in marathi["slides"]] == [s.get("background_image") for s in english]
+    assert "(Marathi)" in marathi["caption"]  # the mock writes the caption in the language it is asked for
+    # The stock disclaimer comes in the caption's language (static copy, not a translation).
+    assert marathi["caption"].endswith("केवळ शैक्षणिक माहितीसाठी")
+    assert ws["content"]["English"]["caption"].endswith("Educational only")
+
+
+@pytest.mark.asyncio
+async def test_workspace_offers_location_keywords_and_puts_them_in_the_caption(client: AsyncClient, db_session: AsyncSession):
+    headers, project_id, body = await _studio(client, db_session, "keywords@example.com")
+    await db_session.execute(
+        update(Doctor).where(Doctor.id == body["doctor"]["id"]).values(specialization="Cardiology", clinic_address="FC Road, Shivajinagar, Pune 411005")
+    )
+    await db_session.commit()
+    await client.patch("/api/v1/settings", json={"disclaimer_text": "Educational only."}, headers=headers)
+    ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
+    assert ws["keyword_suggestions"][:2] == ["Cardiologist in Pune", "Cardiologist in Shivajinagar"]
+    assert ws["source_line"] is None  # not from a news article: nothing to cite
+
+    regenerated = await client.post(f"/api/v1/studio/projects/{project_id}/caption/regenerate", json={"language": "English"}, headers=headers)
+    caption = regenerated.json()["content"]["English"]["caption"]
+    assert "\n\n📍 Cardiologist in Pune | Cardiologist in Shivajinagar" in caption
+    assert caption.endswith("\n\nEducational only.")  # the disclaimer still ends it
+
+
+@pytest.mark.asyncio
+async def test_caption_is_rewritten_around_the_doctors_own_keywords(client: AsyncClient, db_session: AsyncSession):
+    headers, project_id, body = await _studio(client, db_session, "ownkeywords@example.com")
+    await _set_tier(db_session, body["doctor"]["id"], PlanTier.PRO)
+    await db_session.execute(update(Doctor).where(Doctor.id == body["doctor"]["id"]).values(specialization="Cardiology", clinic_address="Baner, Pune"))
+    await db_session.commit()
+    await client.post(f"/api/v1/studio/projects/{project_id}/variants", json={"language": "Hindi"}, headers=headers)
+
+    response = await client.post(
+        f"/api/v1/studio/projects/{project_id}/caption/regenerate",
+        json={"language": "Hindi", "keywords": ["Heart clinic  Baner", "Cardiologist in Pune"]}, headers=headers,
+    )
+    assert response.status_code == 200
+    caption = response.json()["content"]["Hindi"]["caption"]
+    # Written around them (the mock says so), and they make the keywords line, in English.
+    assert "See a Heart clinic Baner, Cardiologist in Pune near you. (Hindi)" in caption
+    assert "📍 Heart clinic Baner | Cardiologist in Pune" in caption
+    assert "Cardiologist in Baner" not in caption  # the profile's suggestions don't come back
+
+    refused = await client.post(
+        f"/api/v1/studio/projects/{project_id}/caption/regenerate", json={"language": "English", "keywords": ["पुणे डॉक्टर"]}, headers=headers
+    )
+    assert refused.status_code == 422
