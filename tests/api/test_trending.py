@@ -7,7 +7,12 @@ from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import update
 
+from app.models.settings import DoctorSettings
+from app.models.trending import TrendingTopic
+from app.services.content_language import in_indic_script
+from app.services.providers.common import NewsArticle
 from app.services.providers.news.mock_provider import MockNewsProvider
 from tests.api.helpers import auth_headers, register_doctor, seed_plan_definitions
 
@@ -134,3 +139,30 @@ async def test_the_hottest_topic_is_flagged_and_a_planned_one_is_selected(client
     after = await _trends(client, headers)
     assert [t["selected"] for t in after] == [t["id"] == topics[2]["id"] for t in topics]
     assert after[0]["hot"] and after[0]["id"] == topics[0]["id"]
+
+
+@pytest.mark.asyncio
+async def test_trends_are_english_even_for_a_doctor_writing_in_marathi(client: AsyncClient, db_session, news: _News):
+    body = await register_doctor(client, email="marathi@example.com")
+    headers = auth_headers(body["access_token"])
+    await db_session.execute(
+        update(DoctorSettings).where(DoctorSettings.doctor_id == body["doctor"]["id"]).values(default_language="Marathi")
+    )
+    # Found when trends could be in another language: the week's trends are found again.
+    db_session.add(TrendingTopic(
+        doctor_id=body["doctor"]["id"], week_start=date(2026, 10, 5), specialization="Cardiology", rank=0,
+        topic="डेंग्यूचे रुग्ण वाढले", genre="Lokmat", growth="Oct 05",
+    ))
+    await db_session.commit()
+
+    async def with_a_marathi_article(specialization, count=10, exclude=()):
+        articles = await MockNewsProvider().fetch_health_topics(specialization, count=count, exclude=exclude)
+        return [NewsArticle(title="हृदयविकाराची लक्षणे", description="", source="Lokmat", url="https://lokmat.example/a",
+                            published_at="2026-10-06"), *articles]
+
+    with patch.object(news, "fetch_health_topics", side_effect=with_a_marathi_article):
+        topics = await _trends(client, headers)
+
+    assert len(topics) == 5
+    assert not any(in_indic_script(t["topic"], t["description"]) for t in topics)
+    assert all(t["source_name"] != "Lokmat" for t in topics)

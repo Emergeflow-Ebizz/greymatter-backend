@@ -71,6 +71,22 @@ async def test_drops_stale_articles():
 
 
 @pytest.mark.asyncio
+async def test_drops_articles_not_in_english():
+    provider, client = _provider(_response([
+        _search(("https://lokmat.example/dengue", "डेंग्यूचे रुग्ण वाढले", ""), ("https://a.example/summary", "Dengue cases rise", ""),
+                ("https://a.example/heat", "Heat stroke advice", "")),
+        _submit([
+            {"url": "https://lokmat.example/dengue", "title": "x", "source": "Lokmat", "published_date": _TODAY, "description": "d"},
+            {"url": "https://a.example/summary", "title": "x", "source": "A", "published_date": _TODAY, "description": "डेंग्यू"},
+            {"url": "https://a.example/heat", "title": "x", "source": "A", "published_date": _TODAY, "description": "d"},
+        ]),
+    ]))
+    # Neither a Marathi headline nor a Marathi summary is passed on.
+    assert [a.title for a in await provider.fetch_health_topics("Cardiology")] == ["Heat stroke advice"]
+    assert "English-language articles only" in client.messages.create.await_args.kwargs["system"]
+
+
+@pytest.mark.asyncio
 async def test_continues_after_pause_turn_and_collects_results_from_every_round():
     first = _response([_search(("https://a.example/1", "One", ""))], stop_reason="pause_turn")
     second = _response([_submit([{"url": "https://a.example/1", "title": "One", "source": "A", "description": "d"}])])

@@ -1,7 +1,7 @@
 from datetime import date, timedelta
 
 from fastapi import APIRouter
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from app.api.v1.endpoints import weekly_plan
 from app.core.deps import CurrentDoctor, DbSession
@@ -9,6 +9,7 @@ from app.models.doctor import Doctor
 from app.models.trending import TrendingTopic
 from app.models.weekly_plan import WeeklyPlan, WeeklyPlanDay
 from app.schemas.trending import TrendingTopicOut
+from app.services.content_language import in_indic_script
 from app.services.providers.common import NewsArticle
 from app.services.providers.news.registry import get_news_provider
 from app.services.locks import advisory_xact_lock
@@ -33,7 +34,13 @@ async def _doctors_trends(db: DbSession, doctor_id: int, week_start: date) -> li
         .where(TrendingTopic.doctor_id == doctor_id, TrendingTopic.week_start == week_start)
         .order_by(TrendingTopic.rank)
     )
-    return list(result.scalars().all())
+    topics = list(result.scalars().all())
+    if any(in_indic_script(t.topic, t.description) for t in topics):
+        # Trends are English only: a week found with non-English news is found again.
+        await db.execute(delete(TrendingTopic).where(TrendingTopic.id.in_([t.id for t in topics])))
+        await db.flush()
+        return []
+    return topics
 
 
 async def _out(db: DbSession, doctor_id: int, week_start: date, topics: list[TrendingTopic]) -> list[TrendingTopicOut]:
@@ -101,6 +108,8 @@ async def list_trending(doctor: CurrentDoctor, db: DbSession) -> list[TrendingTo
         title = article.title.strip().lower()
         if article.url in taken_urls or title in taken_titles or title in {a.title.strip().lower() for a in fresh}:
             continue  # a colleague already has it (or it's a repeat): never show it twice
+        if in_indic_script(article.title, article.description):
+            continue  # trends are English only
         fresh.append(article)
 
     for rank, article in enumerate(fresh[:TRENDING_COUNT]):

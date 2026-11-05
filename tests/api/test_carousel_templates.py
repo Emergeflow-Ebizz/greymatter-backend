@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.enums import ContentType, PlanTier
 from app.models.template import Template
 from app.models.usage import UsageQuota
-from app.services.carousel_templates import TEMPLATES, template_brief, template_slides_schema
+from app.services.carousel_templates import TEMPLATES, get_template, layout_order, template_brief, template_slides_schema
 from app.services.providers.image_generation.mock_provider import MockImageGenerationProvider
 from tests.api.helpers import register_doctor, seed_plan_definitions
 from tests.api.test_studio_editor import _save_body, _set_tier, _web
@@ -27,7 +27,7 @@ async def _designed(db_session: AsyncSession, key: str) -> int:
     return row.id
 
 
-async def _project(client, db_session, email, key="vitals", content_type="Carousel", approve=True, tier=None):
+async def _project(client, db_session, email, key="vitals", content_type="Carousel", approve=True, tier=None, slide_count=None):
     await seed_plan_definitions(db_session)
     body = await register_doctor(client, email=email)
     if tier:
@@ -36,7 +36,8 @@ async def _project(client, db_session, email, key="vitals", content_type="Carous
     template_id = await _designed(db_session, key)
     response = await client.post(
         "/api/v1/projects",
-        json={"name": "BP", "topic": "Blood pressure basics", "content_type": content_type, "template_id": template_id},
+        json={"name": "BP", "topic": "Blood pressure basics", "content_type": content_type, "template_id": template_id,
+              **({"slide_count": slide_count} if slide_count else {})},
         headers=headers,
     )
     assert response.status_code == 201, response.text
@@ -83,7 +84,7 @@ async def test_content_is_made_in_the_templates_own_layouts(client: AsyncClient,
 
     assert project["template_layout"] == key
     slides = _carousel(project)["slides"]
-    assert len(slides) == len(template.slides) == 4
+    assert len(slides) == len(template.slides)
     for slide, layout in zip(slides, template.slides):
         fields = slide["template"]
         assert slide["heading"] == fields["title"] and slide["body"] == fields.get("body", "")
@@ -106,6 +107,39 @@ async def test_content_is_made_in_the_templates_own_layouts(client: AsyncClient,
     assert [t["layout"] for t in ws["templates"]] == [key]  # only its own template on offer
     library = {i["id"] for i in ws["background_images"]}
     assert {p for p in pictures if p} <= library
+
+
+def test_more_slides_repeat_the_middle_layouts_and_fewer_drop_them():
+    assert layout_order(4, None) == [0, 1, 2, 3]
+    assert layout_order(4, 4) == [0, 1, 2, 3]
+    assert layout_order(4, 7) == [0, 1, 2, 1, 2, 1, 3]  # cover, middles in turn, closing
+    assert layout_order(4, 3) == [0, 1, 3]
+    assert layout_order(4, 2) == [0, 3]
+    assert layout_order(7, 10) == [0, 1, 2, 3, 4, 5, 1, 2, 3, 6]
+    warm = get_template("warm", 6)
+    assert len(warm.slides) == 6 and warm.slides[3] == TEMPLATES["warm"].slides[1]
+    brief = template_brief(warm)
+    assert "exactly 6 slides" in brief and "Slide 4 - the same layout as slide 2" in brief
+    assert list(template_slides_schema(warm)["properties"]) == [f"slide_{i}" for i in range(1, 7)]
+
+
+@pytest.mark.asyncio
+async def test_a_longer_template_carousel_reuses_its_slides(client: AsyncClient, db_session: AsyncSession):
+    images = _Images()
+    with patch("app.api.v1.endpoints.projects.get_image_generation_provider", return_value=images):
+        headers, project_id, _ = await _project(client, db_session, "tpl-long@example.com", key="vitals", slide_count=7)
+    project = (await client.get(f"/api/v1/projects/{project_id}", headers=headers)).json()
+    slides = _carousel(project)["slides"]
+    assert project["slide_count"] == 7
+    assert [s["template"]["layout"] for s in slides] == [0, 1, 2, 1, 2, 1, 3]
+    assert all(s["template"]["title"] for s in slides)
+    sized = get_template("vitals", 7)
+    assert images.aspects == [aspect for _, aspect in sized.image_slots]
+    # The studio keeps the seven slides on save.
+    ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
+    response = await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws), headers=headers)
+    assert response.status_code == 200, response.text
+    assert [s["template"]["layout"] for s in response.json()["content"]["English"]["slides"]] == [0, 1, 2, 1, 2, 1, 3]
 
 
 def test_the_prompt_names_every_field_and_limit():
@@ -148,7 +182,7 @@ async def test_the_library_offers_the_designs_not_retired_entries(client: AsyncC
     templates = (await client.get("/api/v1/templates", headers={"Authorization": f"Bearer {body['access_token']}"})).json()
     carousels = [t for t in templates if t["category"] == "Carousel"]
     assert [t["layout"] for t in carousels] == list(TEMPLATES)
-    assert [t["unlocked"] for t in carousels] == [True, True, False, False, False, False]  # a FREE doctor
+    assert [t["unlocked"] for t in carousels] == [t.tier == PlanTier.FREE for t in TEMPLATES.values()]  # a FREE doctor
 
 
 # --- Background: the template, an AI image or the brand colours -------------------------------
@@ -305,7 +339,7 @@ async def test_moved_design_elements_stay_with_the_template_slides_and_its_langu
     headers, project_id, _ = await _project(client, db_session, "tplelements@example.com", tier=PlanTier.PRO)
     ws = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
     slides = ws["content"]["English"]["slides"]
-    slides[1]["elements"] = {"accent-bar": {"dx": -20, "dy": 15, "scale": 0.5, "hidden": False, "color": "#B42318", "text": None}}
+    slides[1]["elements"] = {"accent-bar": {"dx": -20, "dy": 15, "scale": 0.5, "hidden": False, "color": "#B42318", "text": None, "font": None, "size": None}}
 
     saved = await client.put(f"/api/v1/studio/projects/{project_id}", json=_save_body(ws, slides=slides), headers=headers)
     assert saved.status_code == 200, saved.text

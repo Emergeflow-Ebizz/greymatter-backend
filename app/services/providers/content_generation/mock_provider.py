@@ -161,7 +161,7 @@ class MockContentGenerationProvider(ContentGenerationProvider):
             (topic, "An educational overview for patients."),
             ("Why it matters", "Early awareness changes outcomes."),
             ("What to do", "Talk to your doctor about a simple next step."),
-            ("Sources", "Reviewed clinical guidance. Educational only."),
+            ("Sources", "Reviewed clinical guidance."),
         ]
         canned += [(f"Point {i + 1}", "One more thing worth knowing.") for i in range(len(canned), slide_count)]
         tag = _tag(language)

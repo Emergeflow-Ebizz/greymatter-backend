@@ -23,7 +23,7 @@ from app.api.v1.endpoints.projects import (
     source_line,
 )
 from app.core.config import settings
-from app.services.caption_keywords import location_keywords
+from app.services.caption_keywords import keyword_suggestions, without_stock_disclaimer
 from app.core.deps import CurrentDoctor, CurrentPlatform, DbSession, require_web_client, web_only_message
 from app.models.doctor import Doctor
 from app.models.enums import AssetKey, ContentType, Language, PlanTier, SpendAction
@@ -102,7 +102,7 @@ def _base_content(project: ContentProject) -> StudioContent | None:
         return None
     return StudioContent(
         slides=carousel.content.get("slides", []),
-        caption=caption.content.get("caption", ""),
+        caption=without_stock_disclaimer(caption.content.get("caption", "")),
         hashtags=caption.content.get("hashtags", []),
     )
 
@@ -134,7 +134,8 @@ async def _workspace(db: DbSession, doctor: Doctor, project_id: int) -> StudioWo
         content[project.language] = base
     for variant in project.language_variants:
         content[variant.language] = StudioContent(
-            slides=variant.slides, caption=variant.caption.get("caption", ""), hashtags=variant.caption.get("hashtags", [])
+            slides=variant.slides, caption=without_stock_disclaimer(variant.caption.get("caption", "")),
+            hashtags=variant.caption.get("hashtags", []),
         )
 
     layout = project.template_layout
@@ -150,7 +151,9 @@ async def _workspace(db: DbSession, doctor: Doctor, project_id: int) -> StudioWo
         doctor=DoctorProfile.model_validate(doctor),
         settings=DoctorSettingsOut.model_validate(prefs),
         source_line=await source_line(db, project),
-        keyword_suggestions=location_keywords(doctor.specialization, doctor.clinic_name, doctor.clinic_address),
+        keyword_suggestions=keyword_suggestions(
+            doctor.specialization, doctor.clinic_name, doctor.clinic_address, base.hashtags if base else None
+        ),
         design=StudioDesign.model_validate(project.design) if project.design else default_design(project, prefs),
         content=content,
         variants=[
@@ -216,14 +219,19 @@ async def save_studio(project_id: int, body: StudioSaveRequest, doctor: CurrentD
             )
         if slide.template and slide.template.image and slide.template.image.image_id not in known_images:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Slide {number}'s picture isn't on this project.")
-    if project.template_layout and len(body.slides) != len(get_template(project.template_layout).slides):
+    sized = get_template(project.template_layout, project.slide_count)
+    if sized and len(body.slides) != len(sized.slides):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"A {get_template(project.template_layout).name} carousel keeps its {len(get_template(project.template_layout).slides)} slides.",
+            status_code=status.HTTP_400_BAD_REQUEST, detail=f"A {sized.name} carousel keeps its {len(sized.slides)} slides.",
         )
 
     slides = [s.model_dump(exclude_none=True) for s in body.slides]
-    caption = {"caption": body.caption, "hashtags": body.hashtags}
+    # Hashtags aren't shown or posted any more, but the caption model's tags are kept: they
+    # are what the studio's keyword suggestions are made from.
+    kept = (_asset(project, AssetKey.CAPTION).content or {}) if body.language == project.language else (
+        (_variant(project, body.language).caption or {}) if _variant(project, body.language) else {}
+    )
+    caption = {"caption": body.caption, "hashtags": body.hashtags or kept.get("hashtags", [])}
     if body.language == project.language:
         # New dicts, not in-place edits, so the JSON columns register the change.
         carousel = _asset(project, AssetKey.CAROUSEL)
@@ -275,7 +283,7 @@ async def create_language_variant(
         db, doctor, SpendAction.TRANSLATION, credits=LANGUAGE_VERSION_CREDITS, reference=f"project:{project.id}:{body.language.value}"
     )
 
-    template = get_template(project.template_layout)
+    template = get_template(project.template_layout, len(base.slides))
     package = await get_content_generation_provider().generate_content_package(
         project.topic, content_types_label(project.content_types), project.audience, project.tone, body.language.value,
         slide_count=len(base.slides),
@@ -476,7 +484,7 @@ async def regenerate_picture(
     picture stays as it is."""
     project, _ = await _load(db, doctor, project_id)
     _require_assets(project)
-    template = get_template(project.template_layout)
+    template = get_template(project.template_layout, len(body.slides))
     if template is None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only a designed template's slides have pictures.")
     if body.slide_index >= len(body.slides) or body.slide_index >= len(template.slides) or not template.slides[body.slide_index].image:

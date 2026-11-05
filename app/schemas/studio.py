@@ -81,6 +81,8 @@ class StudioDesign(BaseModel):
     """Heading size in px on the 400px-wide editing canvas; exports scale it to 1080px."""
     photo_position: Corner = "br"
     logo_position: Corner = "tr"
+    doctor_name: bool = True
+    """Whether the slides carry the doctor's name. The closing slide always does."""
     closing_slide: bool = True
     """Every carousel ends on one closing slide: the doctor's contact details and a call to
     action. The clients draw it from the profile and `closing_cta`; it is never stored as a
@@ -153,7 +155,11 @@ class TemplateItem(BaseModel):
 
 
 class TemplateFields(BaseModel):
-    """A designed template slide's own fields (the slide's index picks its layout)."""
+    """A designed template slide's own fields."""
+
+    layout: int | None = Field(default=None, ge=0, le=20)
+    """Which of the template's layouts the slide is drawn in (a longer carousel repeats the
+    middle ones). None = the layout at the slide's own position (carousels made before)."""
 
     kicker: str = Field(default="", max_length=80)
     title: str = Field(default="", max_length=160)
@@ -181,6 +187,10 @@ class SlideElement(BaseModel):
     color: HexColor | None = None
     text: str | None = Field(default=None, max_length=300)
     """Replaces a decorative text (a badge, a label)."""
+    font: str | None = Field(default=None, max_length=60, pattern=r"^[A-Za-z0-9 ]+$")
+    """A typeface the doctor picked for a text on a template slide (a Google font name)."""
+    size: float | None = Field(default=None, ge=6, le=240)
+    """That text's size, in the template's canvas pixels."""
 
 
 ElementKey = Annotated[str, StringConstraints(max_length=40, pattern=r"^[a-z0-9_-]+$")]

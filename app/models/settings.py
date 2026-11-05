@@ -25,7 +25,7 @@ class DoctorSettings(TimestampMixin, Base):
     default_content_type: Mapped[str] = mapped_column(String(50), default="Carousel")
     default_tone: Mapped[str] = mapped_column(String(50), default="Educational")
     always_append_citations: Mapped[bool] = mapped_column(Boolean, default=True)
-    disclaimer_text: Mapped[str] = mapped_column(String(500), default="Educational only")
+    disclaimer_text: Mapped[str] = mapped_column(String(500), default="")
 
     brand_preferences: Mapped[dict] = mapped_column(
         JSON,
