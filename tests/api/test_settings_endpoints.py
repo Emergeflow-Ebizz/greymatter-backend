@@ -105,19 +105,22 @@ async def test_disclaimer_is_appended_to_generated_captions(client: AsyncClient,
 
 
 @pytest.mark.asyncio
-async def test_citation_names_the_real_source_only_when_enabled(client: AsyncClient, db_session: AsyncSession):
+async def test_generated_captions_leave_the_source_line_to_the_studio(client: AsyncClient, db_session: AsyncSession):
+    # The news source is off by default: the studio's "Include sources" switch adds it.
     await seed_plan_definitions(db_session)
     _, headers = await _doctor(client, "citation@example.com")
     plan = (await client.get("/api/v1/weekly-plan", headers=headers)).json()
-    day = plan["days"][0]
-
-    caption = await _caption_after_generation(client, headers, weekly_plan_day_id=day["id"])
-    assert f"Source: {day['source_name']} - {day['source_url']}" in caption
-
-    await client.patch("/api/v1/settings", json={"always_append_citations": False}, headers=headers)
-    second_day = plan["days"][1]
-    caption = await _caption_after_generation(client, headers, weekly_plan_day_id=second_day["id"])
+    caption = await _caption_after_generation(client, headers, weekly_plan_day_id=plan["days"][0]["id"])
     assert "Source:" not in caption
+
+
+@pytest.mark.asyncio
+async def test_the_old_stock_disclaimer_is_not_added(client: AsyncClient, db_session: AsyncSession):
+    await seed_plan_definitions(db_session)
+    _, headers = await _doctor(client, "stockdisclaimer@example.com")
+    await client.patch("/api/v1/settings", json={"disclaimer_text": "Educational only"}, headers=headers)
+    caption = await _caption_after_generation(client, headers)
+    assert "Educational only" not in caption
 
 
 @pytest.mark.asyncio

@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_serializer, model_validator
 
 from app.models.enums import AssetKey, AssetStatus, ContentType, Language, ProjectStatus
+from app.services.caption_keywords import without_stock_disclaimer
 from app.services.providers.common import MAX_CAROUSEL_SLIDES, MAX_VIDEO_SECONDS, MIN_CAROUSEL_SLIDES, MIN_VIDEO_SECONDS
 from app.services.providers.storage.registry import get_storage_provider
 
@@ -135,6 +136,9 @@ class AssetOut(BaseModel):
     def _loadable_urls(self, content: dict | None) -> dict | None:
         """Generated images (post, images) as URLs the client can load: signed per read on a
         private S3 bucket, never stored. A copy, so the saved content is left alone."""
+        if content and self.key == AssetKey.CAPTION and content.get("caption"):
+            # A caption saved with the old stock disclaimer reads without it.
+            return {**content, "caption": without_stock_disclaimer(content["caption"])}
         if not content or not isinstance(content.get("urls"), list):
             return content
         storage = get_storage_provider()

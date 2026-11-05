@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import anthropic
 
+from app.services.content_language import in_indic_script
 from app.services.providers.common import NewsArticle
 from app.services.providers.news.base import NewsProvider, NewsProviderError
 
@@ -46,6 +47,7 @@ branded drug.
 risk, a trend worth a doctor's view, a public-health update, new guidance, or a health myth \
 going around.
 - No two articles about the same story.
+- Submit English-language articles only, never ones in Hindi, Marathi or another language. Write every description in English.
 
 Output: call the submit_news_articles tool once with the articles. Each description is your own \
 one-sentence, neutral summary of what the article reports. Don't add claims the article doesn't \
@@ -175,6 +177,8 @@ def _verified(
         result = found.get(key)
         if result is None or key in seen or len(result["url"]) > 1000:
             continue  # not a page the search returned (or a repeat): never pass it on
+        if in_indic_script(result["title"], str(item.get("description") or "")):
+            continue  # weekly plans and trends are English only
         published = _published(str(item.get("published_date") or ""), result["page_age"])
         if published and published < date.today() - timedelta(days=_MAX_AGE_DAYS):
             continue

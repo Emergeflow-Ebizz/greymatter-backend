@@ -38,7 +38,7 @@ from app.schemas.project import (
     ProjectUpdate,
 )
 from app.services.approvals import reopen_review, void_pending
-from app.services.caption_keywords import keywords_line, location_keywords
+from app.services.caption_keywords import is_stock_disclaimer, keywords_line, location_keywords
 from app.services.content_language import remember_language
 from app.services.image_uploads import delete_stored_image, store_uploaded_image
 from app.services.providers.common import (
@@ -235,11 +235,11 @@ async def save_draft(project_id: int, body: ProjectDraftSave, doctor: CurrentDoc
 
 
 async def _slide_count(db: DbSession, body: ProjectCreate) -> int | None:
-    """The plain carousel's slide count as chosen (else the default); None without a carousel
-    or in a designed template, which has its own four slides."""
+    """The carousel's slide count as chosen (else the default); None without a carousel. A
+    designed template without a chosen count keeps its own slides (None)."""
     if AssetKey.CAROUSEL not in assets_for_types(body.content_types):
         return None
-    if body.template_id is not None:
+    if body.template_id is not None and body.slide_count is None:
         template = await db.get(Template, body.template_id)
         if template is not None and template.layout:
             return None
@@ -417,7 +417,7 @@ async def _generate_all_assets(db: DbSession, project: ContentProject) -> list[s
         background=await _project_background(db, project),
         # The project's own assets: older "All" projects also hold an image set.
         parts={asset.key for asset in project.assets} or set(assets_for_types(project.content_types)),
-        carousel_template=get_template(project.template_layout),
+        carousel_template=get_template(project.template_layout, project.slide_count),
         video_seconds=project.video_seconds or DEFAULT_VIDEO_SECONDS,
         slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
     )
@@ -486,11 +486,9 @@ async def _caption_footer(
     db: DbSession, project: ContentProject, language: str | None = None, keywords: list[str] | None = None
 ) -> str:
     """What every caption carries after its words: the doctor's location keywords (always
-    English, for Instagram search), then the lines Content preferences ask for - the real
-    source article with "Always append citations" on (source_line), and the doctor's
-    disclaimer. The stock disclaimer is given in the caption's language (`language`, else
-    the project's); one the doctor wrote stays in their own words. `keywords` are the
-    doctor's own, in place of the ones from their profile."""
+    English, for Instagram search), then a disclaimer the doctor wrote in Content preferences.
+    The news source line (source_line) is left to the studio's switch. `keywords` are the
+    doctor's own, in place of the ones from their profile. `language` is kept for callers."""
     prefs = await db.scalar(select(DoctorSettings).where(DoctorSettings.doctor_id == project.doctor_id))
     doctor = await db.get(Doctor, project.doctor_id)
     if keywords is None:
@@ -498,29 +496,12 @@ async def _caption_footer(
     keywords = keywords_line(keywords)
     if prefs is None:
         return keywords
-    lines = []
-    if prefs.always_append_citations:
-        line = await source_line(db, project)
-        if line:
-            lines.append(line)
-    if prefs.disclaimer_text and prefs.disclaimer_text.strip():
-        lines.append(_disclaimer(prefs.disclaimer_text.strip(), language or project.language.value))
-    return "\n\n".join(part for part in (keywords, "\n".join(lines)) if part)
-
-
-# The stock disclaimer (DoctorSettings' default) in each language. Static copy, so a Hindi
-# or Marathi caption never ends in English; nothing is machine-translated at run time.
-_STOCK_DISCLAIMER = "Educational only"
-_STOCK_DISCLAIMER_BY_LANGUAGE = {
-    Language.HINDI.value: "केवल शैक्षिक जानकारी के लिए",
-    Language.MARATHI.value: "केवळ शैक्षणिक माहितीसाठी",
-}
-
-
-def _disclaimer(text: str, language: str) -> str:
-    if text.lower() == _STOCK_DISCLAIMER.lower():
-        return _STOCK_DISCLAIMER_BY_LANGUAGE.get(language, text)
-    return text
+    # The news source line is off until the doctor switches it on in the studio. The stock
+    # "Educational only" isn't added; a disclaimer the doctor wrote is.
+    disclaimer = (prefs.disclaimer_text or "").strip()
+    if not disclaimer or is_stock_disclaimer(disclaimer):
+        return keywords
+    return "\n\n".join(part for part in (keywords, disclaimer) if part)
 
 
 def _with_footer(caption_content: dict, footer: str) -> dict:
@@ -558,7 +539,7 @@ async def _fill_asset(
         draft = await build_carousel_draft(
             content_provider, image_provider, project.topic, content_types_label(project.content_types), project.audience, project.tone,
             reference_images=references, language=language, background=background,
-            template=get_template(project.template_layout), slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
+            template=get_template(project.template_layout, project.slide_count), slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
         )
         asset.content = await attach_backgrounds(db, project, draft)
         asset.status = AssetStatus.READY

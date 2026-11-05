@@ -1,14 +1,11 @@
 """The doctor's content language: the one last picked on the create page. The next create
-page starts on it, and weekly-plan and trending ideas are written in it (natively, not
-translated)."""
+page starts on it. It applies from a project's ideas step onward only: weekly-plan and
+trending ideas are always in English."""
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import PlanUpgradeRequiredError
-from app.models.doctor import Doctor
-from app.models.enums import Language, PlanTier
+from app.models.enums import Language
 from app.models.settings import DoctorSettings
-from app.services.usage_service import require_tier
 
 
 async def remember_language(db: AsyncSession, doctor_id: int, language: Language) -> None:
@@ -18,14 +15,7 @@ async def remember_language(db: AsyncSession, doctor_id: int, language: Language
         settings_row.default_language = language.value
 
 
-async def content_language(db: AsyncSession, doctor: Doctor) -> str:
-    """The language to write the doctor's ideas in. English when none is saved, or when the
-    doctor's plan no longer includes other languages."""
-    saved = await db.scalar(select(DoctorSettings.default_language).where(DoctorSettings.doctor_id == doctor.id))
-    if saved not in {language.value for language in Language} or saved == Language.ENGLISH.value:
-        return Language.ENGLISH.value
-    try:
-        require_tier(doctor, PlanTier.PRO, "Multilingual output")
-    except PlanUpgradeRequiredError:
-        return Language.ENGLISH.value
-    return saved
+def in_indic_script(*texts: str | None) -> bool:
+    """True when any text has Indic-script letters (Hindi and Marathi are Devanagari): copy
+    that isn't English, such as a weekly plan built before plans were English only."""
+    return any("ऀ" <= c <= "෿" for text in texts if text for c in text)

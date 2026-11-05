@@ -1,5 +1,7 @@
-"""The designed carousel templates: four fixed slide layouts each, with the fields every
-layout shows. The web app draws them (src/lib/carouselTemplates.js and
+"""The designed carousel templates: a fixed set of slide layouts each (a cover, the middle
+layouts, a closing layout), with the fields every layout shows. A carousel of more slides
+than the template has repeats its middle layouts in turn; one of fewer drops the later
+middle layouts. Either way it opens on the cover and ends on the closing layout. The web app draws them (src/lib/carouselTemplates.js and
 src/components/templates/), the content model fills exactly these fields, and pictures
 inside a slide are generated at their box's shape, in the template's illustration style.
 
@@ -7,12 +9,21 @@ A template slide is stored like any carousel slide - `heading` and `body` (so th
 app and exports still have the words) - plus `template`: the layout's fields. See
 app/schemas/studio.py TemplateFields for the stored shape."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from app.models.enums import PlanTier
 
-TEMPLATE_SLIDE_COUNT = 4
+
+def layout_order(layouts: int, slide_count: int | None) -> list[int]:
+    """Which layout each of `slide_count` slides uses: the cover first, the closing layout
+    last, and the middle layouts in turn between them. None = every layout once."""
+    if slide_count is None or slide_count == layouts:
+        return list(range(layouts))
+    if slide_count <= 1 or layouts <= 1:
+        return [0] * max(slide_count, 1)
+    middle = list(range(1, layouts - 1)) or [0]
+    return [0] + [middle[i % len(middle)] for i in range(slide_count - 2)] + [layouts - 1]
 
 
 @dataclass(frozen=True)
@@ -63,11 +74,22 @@ class CarouselTemplate:
     """How every picture in this template looks, so it sits in the design (style, palette,
     and the plain background colour of its box)."""
     slides: tuple[SlideLayout, ...] = field(default_factory=tuple)
+    order: tuple[int, ...] = ()
+    """Each slide's layout number among the template's own layouts (see `sized`). Empty =
+    the template's own slides, in order."""
 
     @property
     def image_slots(self) -> list[tuple[int, str]]:
         """(slide index, aspect ratio) of every picture box, in slide order."""
         return [(i, s.image) for i, s in enumerate(self.slides) if s.image]
+
+    def layout_of(self, slide_index: int) -> int:
+        return self.order[slide_index] if self.order else slide_index
+
+    def sized(self, slide_count: int | None) -> "CarouselTemplate":
+        """The template laid out over `slide_count` slides (layout_order)."""
+        order = layout_order(len(self.slides), slide_count)
+        return replace(self, slides=tuple(self.slides[i] for i in order), order=tuple(order))
 
 
 _TITLE_HOOK = "the hook, as the title"
@@ -404,12 +426,503 @@ TEMPLATES: dict[str, CarouselTemplate] = {
                 ),
             ),
         ),
+        CarouselTemplate(
+                    key="mono",
+                    name="Mono Bold",
+                    description="Pale grey with huge uppercase headlines that run from light into bold, italic notes and big faded tip numbers: a cover, five tips and a closing line.",
+                    tier=PlanTier.FREE,
+                    image_style=(
+                        "minimal flat black line illustration, simple shapes, centred, on a plain light grey (#F0F0F0) background"
+                    ),
+                    slides=(
+                        SlideLayout(
+                            purpose="Cover: the hook as one big headline, light words running into a bold ending.",
+                            fields=(
+                                Text("kicker", 18, "a short topic hashtag, e.g. '#SLEEPWELL'"),
+                                Text("title", 30, "the first words of the hook, shown light, e.g. 'Better sleep starts with'"),
+                                Text("quote", 18, "the last one to three words of the hook, shown bold, e.g. 'these habits'"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 1: the first tip as a two-part headline and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#SLEEPWELL'"),
+                                Text("title", 14, "the first one or two words of the tip, shown light, e.g. 'Morning'"),
+                                Text("quote", 18, "the last one to three words, shown bold, e.g. 'daylight'"),
+                                Text("body", 95, "one plain sentence that explains the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 2: the second tip as a two-part headline and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#SLEEPWELL'"),
+                                Text("title", 14, "the first one or two words of the tip, shown light, e.g. 'Morning'"),
+                                Text("quote", 18, "the last one to three words, shown bold, e.g. 'daylight'"),
+                                Text("body", 95, "one plain sentence that explains the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 3: the third tip as a two-part headline and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#SLEEPWELL'"),
+                                Text("title", 14, "the first one or two words of the tip, shown light, e.g. 'Morning'"),
+                                Text("quote", 18, "the last one to three words, shown bold, e.g. 'daylight'"),
+                                Text("body", 95, "one plain sentence that explains the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 4: the fourth tip as a two-part headline and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#SLEEPWELL'"),
+                                Text("title", 14, "the first one or two words of the tip, shown light, e.g. 'Morning'"),
+                                Text("quote", 18, "the last one to three words, shown bold, e.g. 'daylight'"),
+                                Text("body", 95, "one plain sentence that explains the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 5: the last tip as a two-part headline and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#SLEEPWELL'"),
+                                Text("title", 14, "the first one or two words of the tip, shown light, e.g. 'Morning'"),
+                                Text("quote", 18, "the last one to three words, shown bold, e.g. 'daylight'"),
+                                Text("body", 95, "one plain sentence that explains the tip, ending on when to see a doctor if it fits"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Ending: a short closing line for the reader, e.g. a reminder to save or share the post, or the key takeaway.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover"),
+                                Text("title", 26, "the first words of the closing line, shown light, e.g. 'Don't forget to save'"),
+                                Text("quote", 18, "the last one to three words, shown bold, e.g. 'this post'"),
+                            ),
+                        ),
+                    ),
+                ),
+        CarouselTemplate(
+            key="serif",
+            name="Simple Serif",
+            description="Off-white with huge black serif headlines, an italic line under each and a purple hashtag: a cover, five tips and a save-this-post page.",
+            tier=PlanTier.FREE,
+            image_style=(
+                "minimal flat illustration in black and soft purple (#8C52FF), simple shapes, centred, on a plain off-white "
+                "(#F9F9F9) background"
+            ),
+            slides=(
+                SlideLayout(
+                    purpose="Cover: the hook in two to four short words, set very large.",
+                    fields=(
+                        Text("kicker", 18, "a short hashtag topic tag in capitals, the same on every slide, e.g. '#SLEEPWELL'"),
+                        Text("title", 26, "the hook in two to four short words, e.g. 'Rest is medicine'"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 1: a two or three word headline and one plain sentence.",
+                    fields=(
+                        Text("kicker", 18, "a short hashtag topic tag in capitals, the same on every slide, e.g. '#SLEEPWELL'"),
+                        Text("title", 22, "two or three words, e.g. 'Keep set hours'"),
+                        Text("body", 90, "one plain sentence that explains the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 2: a two or three word headline and one plain sentence.",
+                    fields=(
+                        Text("kicker", 18, "a short hashtag topic tag in capitals, the same on every slide, e.g. '#SLEEPWELL'"),
+                        Text("title", 22, "two or three words, e.g. 'Dim the screens'"),
+                        Text("body", 90, "one plain sentence that explains the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 3: a two or three word headline and one plain sentence.",
+                    fields=(
+                        Text("kicker", 18, "a short hashtag topic tag in capitals, the same on every slide, e.g. '#SLEEPWELL'"),
+                        Text("title", 22, "two or three words, e.g. 'Cut late caffeine'"),
+                        Text("body", 90, "one plain sentence that explains the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 4: a two or three word headline and one plain sentence.",
+                    fields=(
+                        Text("kicker", 18, "a short hashtag topic tag in capitals, the same on every slide, e.g. '#SLEEPWELL'"),
+                        Text("title", 22, "two or three words, e.g. 'Keep it cool'"),
+                        Text("body", 90, "one plain sentence that explains the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 5: the last tip, as a two or three word headline and one plain sentence ending on when to see a doctor if it fits.",
+                    fields=(
+                        Text("kicker", 18, "a short hashtag topic tag in capitals, the same on every slide, e.g. '#SLEEPWELL'"),
+                        Text("title", 22, "two or three words, e.g. 'Ask for help'"),
+                        Text("body", 90, "one plain sentence that explains the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Closing: a short, warm line asking the reader to save the post, set very large.",
+                    fields=(
+                        Text("kicker", 18, "a short hashtag topic tag in capitals, the same on every slide, e.g. '#SLEEPWELL'"),
+                        Text("title", 34, "a short closing line in five to seven words, e.g. 'Don’t forget to save this post'"),
+                    ),
+                ),
+            ),
+        ),
+        CarouselTemplate(
+            key="circled",
+            name="Circled Tips",
+            description="Off-white with elegant serif headlines, a hand-drawn lime circle around a key word and each tip number, and a lime arrow button: a cover, four tips and a closing question.",
+            tier=PlanTier.FREE,
+            image_style=(
+                "minimal flat illustration in dark grey (#333333) and lime green (#C1FF72), simple shapes, centred, on a "
+                "plain off-white (#FAFAFA) background"
+            ),
+            slides=(
+                SlideLayout(
+                    purpose="Cover: the hook as one headline whose last word or two are circled in lime, with a small capitals subtitle.",
+                    fields=(
+                        Text("kicker", 24, "a short topic label in capitals, the same on every slide, e.g. 'HEART HEALTH 101'"),
+                        Text("title", 40, "the headline without its last one or two words, e.g. 'Simple ways to protect your'"),
+                        Text("quote", 14, "the last one or two words of the headline, circled, e.g. 'Heart'"),
+                        Text("body", 34, "a short subtitle that leads into the tips, e.g. 'What you can start today'"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 1: a short headline and two plain sentences.",
+                    fields=(
+                        Text("kicker", 24, "a short topic label in capitals, the same on every slide, e.g. 'HEART HEALTH 101'"),
+                        Text("title", 24, "two to four words, e.g. 'Move every day'"),
+                        Text("body", 140, "two plain sentences that explain the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 2: a short headline and two plain sentences.",
+                    fields=(
+                        Text("kicker", 24, "a short topic label in capitals, the same on every slide, e.g. 'HEART HEALTH 101'"),
+                        Text("title", 24, "two to four words, e.g. 'Cut back on salt'"),
+                        Text("body", 140, "two plain sentences that explain the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 3: a short headline and two plain sentences.",
+                    fields=(
+                        Text("kicker", 24, "a short topic label in capitals, the same on every slide, e.g. 'HEART HEALTH 101'"),
+                        Text("title", 24, "two to four words, e.g. 'Sleep seven to eight hours'"),
+                        Text("body", 140, "two plain sentences that explain the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 4: the last tip, as a short headline and two plain sentences ending on when to see a doctor if it fits.",
+                    fields=(
+                        Text("kicker", 24, "a short topic label in capitals, the same on every slide, e.g. 'HEART HEALTH 101'"),
+                        Text("title", 24, "two to four words, e.g. 'Know your numbers'"),
+                        Text("body", 140, "two plain sentences that explain the tip"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Closing: one engaging question to the reader about the topic, set centred under a question mark.",
+                    fields=(
+                        Text("kicker", 24, "a short topic label in capitals, the same on every slide, e.g. 'HEART HEALTH 101'"),
+                        Text("title", 80, "one question to the reader, e.g. 'Which of these small changes will you start this week?'"),
+                    ),
+                ),
+            ),
+        ),
+        CarouselTemplate(
+                    key="violet",
+                    name="Violet Highlight",
+                    description="Pale grey with bold headlines that open on a violet word, a tilted violet sticker and a progress tick down the edge: a cover, five tips and a closing line.",
+                    tier=PlanTier.PRO,
+                    image_style=(
+                        "flat illustration in violet (#5E17EB) and lavender (#D6C8F2), simple rounded shapes, centred, on a plain "
+                        "light grey (#F0F0F0) background"
+                    ),
+                    slides=(
+                        SlideLayout(
+                            purpose="Cover: the hook as a bold headline opening on a violet word, with one word on a sticker.",
+                            fields=(
+                                Text("kicker", 18, "a short topic hashtag, e.g. '#HEARTHEALTH'"),
+                                Text("quote", 10, "the hook's first word, shown violet, e.g. 'Protect'"),
+                                Text("title", 26, "the rest of the hook in Title Case, e.g. 'Your Heart Every Day'"),
+                                Text("note", 12, "one or two words on a violet sticker that round off the hook, e.g. 'Habits'"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 1: the first tip as a headline opening on an action verb, and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#HEARTHEALTH'"),
+                                Text("quote", 10, "the tip's first word, an action verb, shown violet, e.g. 'Move'"),
+                                Text("title", 30, "the rest of the headline in Title Case, e.g. 'Your Body Most Days'"),
+                                Text("body", 100, "one plain sentence that explains the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 2: the second tip as a headline opening on an action verb, and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#HEARTHEALTH'"),
+                                Text("quote", 10, "the tip's first word, an action verb, shown violet, e.g. 'Move'"),
+                                Text("title", 30, "the rest of the headline in Title Case, e.g. 'Your Body Most Days'"),
+                                Text("body", 100, "one plain sentence that explains the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 3: the third tip as a headline opening on an action verb, and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#HEARTHEALTH'"),
+                                Text("quote", 10, "the tip's first word, an action verb, shown violet, e.g. 'Move'"),
+                                Text("title", 30, "the rest of the headline in Title Case, e.g. 'Your Body Most Days'"),
+                                Text("body", 100, "one plain sentence that explains the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 4: the fourth tip as a headline opening on an action verb, and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#HEARTHEALTH'"),
+                                Text("quote", 10, "the tip's first word, an action verb, shown violet, e.g. 'Move'"),
+                                Text("title", 30, "the rest of the headline in Title Case, e.g. 'Your Body Most Days'"),
+                                Text("body", 100, "one plain sentence that explains the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 5: the last tip as a headline opening on an action verb, and one plain sentence.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover, e.g. '#HEARTHEALTH'"),
+                                Text("quote", 10, "the tip's first word, an action verb, shown violet, e.g. 'Move'"),
+                                Text("title", 30, "the rest of the headline in Title Case, e.g. 'Your Body Most Days'"),
+                                Text("body", 100, "one plain sentence that explains the tip, ending on when to see a doctor if it fits"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Ending: a short closing line for the reader, e.g. a reminder to save or share the post, with its last words on a sticker.",
+                            fields=(
+                                Text("kicker", 18, "the same short hashtag as the cover"),
+                                Text("quote", 14, "the first one or two words of the closing line, shown violet, e.g. 'Don't forget'"),
+                                Text("title", 16, "the next few words, e.g. 'to save'"),
+                                Text("note", 12, "the last one or two words, on a violet sticker, e.g. 'this post'"),
+                            ),
+                        ),
+                    ),
+                ),
+        CarouselTemplate(
+            key="bloom",
+            name="Soft Bloom",
+            description="Warm light grey with an elegant serif headline and one italic phrase, a lime asterisk, an orange dot and a lilac flower: a cover and four tips in rounded outline boxes.",
+            tier=PlanTier.PRO,
+            image_style=(
+                "soft flat illustration in lime (#CFE058), orange (#E07E3C) and lilac (#DDCBDF), simple rounded shapes, "
+                "centred, on a plain warm light grey (#F0EEEE) background"
+            ),
+            slides=(
+                SlideLayout(
+                    purpose="Cover: the hook as one short headline that starts with an italic phrase.",
+                    fields=(
+                        Text("quote", 16, "the first one to three words, shown in italics, e.g. 'daily habits'"),
+                        Text("title", 30, "the rest of the headline, e.g. 'for healthy, glowing skin'"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 1: a short headline that ends on an italic word, and a short paragraph.",
+                    fields=(
+                        Text("title", 16, "the first words of the headline, e.g. 'Cleanse Your'"),
+                        Text("quote", 12, "the last one or two words, shown in italics, e.g. 'Skin'"),
+                        Text("body", 190, "two or three plain sentences that explain the tip and why it helps"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 2: a short headline that ends on an italic word, and a short paragraph.",
+                    fields=(
+                        Text("title", 16, "the first words of the headline, e.g. 'Don't Forget to'"),
+                        Text("quote", 12, "the last one or two words, shown in italics, e.g. 'Hydrate'"),
+                        Text("body", 190, "two or three plain sentences that explain the tip and why it helps"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 3: a short headline that ends on an italic word, and a short paragraph.",
+                    fields=(
+                        Text("title", 16, "the first words of the headline, e.g. 'Put On'"),
+                        Text("quote", 12, "the last one or two words, shown in italics, e.g. 'Sunscreen'"),
+                        Text("body", 190, "two or three plain sentences that explain the tip and why it helps"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Tip 4: the last tip, as a short headline that ends on an italic word, and a short paragraph.",
+                    fields=(
+                        Text("title", 16, "the first words of the headline, e.g. 'Remove Your'"),
+                        Text("quote", 12, "the last one or two words, shown in italics, e.g. 'Makeup'"),
+                        Text("body", 190, "two or three plain sentences, ending on when to see a doctor if it fits"),
+                    ),
+                ),
+            ),
+        ),
+        CarouselTemplate(
+            key="phone",
+            name="Phone Frame",
+            description="Dusty pink with a black phone on every slide and tall condensed capitals on its screen: a hook, what it can mean, a key fact, two reframes and a closing question.",
+            tier=PlanTier.PRO,
+            image_style=(
+                "simple flat illustration in black (#0B0B0B) and dusty pink (#C9A9A9), clean lines, centred, on a plain "
+                "dusty pink (#E3D4D4) background"
+            ),
+            slides=(
+                SlideLayout(
+                    purpose="Cover: the hook, a situation the reader recognises, in a few big words that trail off.",
+                    fields=(
+                        Text("kicker", 18, "a short hashtag for the topic, e.g. '#SUGARCHECK'"),
+                        Text("title", 36, "the hook in four to six short words, e.g. 'When your report says prediabetes' (no closing dots: the design adds them)"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="What it can mean: a short heading and five short plain lines.",
+                    fields=(
+                        Text("kicker", 18, "the same hashtag as the cover"),
+                        Text("title", 18, "two or three words, e.g. 'It can mean'"),
+                    ),
+                    items=Items(5, (Text("text", 42, "one short plain line"),), "five short lines on what the situation can mean"),
+                ),
+                SlideLayout(
+                    purpose="The key fact: a short heading and one or two plain sentences.",
+                    fields=(
+                        Text("kicker", 18, "the same hashtag as the cover"),
+                        Text("title", 18, "two or three words, e.g. 'Remember that'"),
+                        Text("body", 140, "the one thing to remember, in one or two plain sentences"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Reframe 1: a worried or unhelpful thought, and a healthier way to put it.",
+                    fields=(
+                        Text("kicker", 18, "the same hashtag as the cover"),
+                        Text("title", 18, "a short lead-in, e.g. 'You can reframe'"),
+                        Text("quote", 50, "the unhelpful thought in double quotes, e.g. '\"I can never eat sweets again\"'"),
+                        Text("note", 6, "a linking word, e.g. 'To'"),
+                        Text("body", 60, "the healthier thought in double quotes, e.g. '\"I can enjoy a small treat after a meal\"'"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Reframe 2: another unhelpful thought, and a healthier way to put it.",
+                    fields=(
+                        Text("kicker", 18, "the same hashtag as the cover"),
+                        Text("title", 18, "a short lead-in, e.g. 'You can reframe'"),
+                        Text("quote", 50, "the unhelpful thought in double quotes, e.g. '\"I have no time to exercise\"'"),
+                        Text("note", 6, "a linking word, e.g. 'To'"),
+                        Text("body", 60, "the healthier thought in double quotes, e.g. '\"A 15 minute walk after meals counts\"'"),
+                    ),
+                ),
+                SlideLayout(
+                    purpose="Ending: a short question to the reader and one plain next step.",
+                    fields=(
+                        Text("kicker", 18, "the same hashtag as the cover"),
+                        Text("title", 32, "a short question to the reader, e.g. 'When did you last check yours?'"),
+                        Text("body", 60, "one plain next step, e.g. 'Ask about an HbA1c test at your next visit.'"),
+                    ),
+                ),
+            ),
+        ),
+        CarouselTemplate(
+                    key="sunrise",
+                    name="Golden Principle",
+                    description="Warm cream with a golden sun in thin rings moving across the slides, classic serif headlines and a ruled footer: a cover, three principles and a closing question.",
+                    tier=PlanTier.PRO,
+                    image_style=(
+                        "soft flat illustration in golden yellow (#EAAE12) and near black, simple round shapes, centred, on a plain "
+                        "warm cream (#F5EFE6) background"
+                    ),
+                    slides=(
+                        SlideLayout(
+                            purpose="Cover: the motto of the post as two or three very short sentences, and a short tagline.",
+                            fields=(
+                                Text("kicker", 18, "a short topic label in capitals, e.g. 'DAILY PRINCIPLE'"),
+                                Text("title", 36, "two or three very short sentences in title case, e.g. 'Move More. Sit Less. Feel Better.'"),
+                                Text("note", 42, "a short tagline that sums up the post, e.g. 'Small steps add up to a stronger heart'"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Principle 1: the first habit or idea, as a short serif headline and one or two plain sentences.",
+                            fields=(
+                                Text("kicker", 18, "the same short topic label as the cover, e.g. 'DAILY PRINCIPLE'"),
+                                Text("title", 30, "three or four words in title case, e.g. 'Rest Is Part of Training'"),
+                                Text("body", 110, "one or two plain sentences that explain the principle"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Principle 2: the second habit or idea, as a short serif headline and one or two plain sentences.",
+                            fields=(
+                                Text("kicker", 18, "the same short topic label as the cover, e.g. 'DAILY PRINCIPLE'"),
+                                Text("title", 30, "three or four words in title case, e.g. 'Rest Is Part of Training'"),
+                                Text("body", 110, "one or two plain sentences that explain the principle"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Principle 3: the third habit or idea, ending on when to see a doctor if it fits, as a short serif headline and one or two plain sentences.",
+                            fields=(
+                                Text("kicker", 18, "the same short topic label as the cover, e.g. 'DAILY PRINCIPLE'"),
+                                Text("title", 30, "three or four words in title case, e.g. 'Rest Is Part of Training'"),
+                                Text("body", 110, "one or two plain sentences that explain the principle"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Closing: a reflective question to the reader, set large.",
+                            fields=(
+                                Text("kicker", 18, "the same short topic label as the cover, e.g. 'DAILY PRINCIPLE'"),
+                                Text("title", 70, "one question to the reader, e.g. 'What is one small way you can move more this week?'"),
+                            ),
+                        ),
+                    ),
+                ),
+        CarouselTemplate(
+                    key="note",
+                    name="Note to Self",
+                    description="Cream and orange slides cut by slanted bands running across the carousel, tall condensed serif headlines and a hand-drawn ring: a cover, three tips and a closing question.",
+                    tier=PlanTier.PRO,
+                    image_style=(
+                        "simple flat illustration in warm orange (#E5733F) and cream, clean shapes, centred, on a plain cream "
+                        "(#F3EFEC) background"
+                    ),
+                    slides=(
+                        SlideLayout(
+                            purpose="Cover: a short reminder to the reader as a headline, and a short phrase circled by hand.",
+                            fields=(
+                                Text("kicker", 16, "a short label in capitals, e.g. 'NOTE TO SELF'"),
+                                Text("title", 28, "three or four words in title case, e.g. 'Rest Is Not a Reward'"),
+                                Text("cta", 34, "a short phrase shown inside a hand-drawn ring, e.g. 'Sleep is part of your health plan'"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 1: the first habit or fact, as a short condensed headline and two or three plain sentences.",
+                            fields=(
+                                Text("kicker", 16, "the same short label as the cover, e.g. 'NOTE TO SELF'"),
+                                Text("title", 34, "three to five words in title case, e.g. 'Seven Hours Is the Floor'"),
+                                Text("body", 150, "two or three plain sentences that explain the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 2: the second habit or fact, as a short condensed headline and two or three plain sentences.",
+                            fields=(
+                                Text("kicker", 16, "the same short label as the cover, e.g. 'NOTE TO SELF'"),
+                                Text("title", 34, "three to five words in title case, e.g. 'Seven Hours Is the Floor'"),
+                                Text("body", 150, "two or three plain sentences that explain the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Tip 3: the third habit or fact, ending on when to see a doctor if it fits, as a short condensed headline and two or three plain sentences.",
+                            fields=(
+                                Text("kicker", 16, "the same short label as the cover, e.g. 'NOTE TO SELF'"),
+                                Text("title", 34, "three to five words in title case, e.g. 'Seven Hours Is the Floor'"),
+                                Text("body", 150, "two or three plain sentences that explain the tip"),
+                            ),
+                        ),
+                        SlideLayout(
+                            purpose="Closing: a reflective question to the reader, set large.",
+                            fields=(
+                                Text("kicker", 16, "the same short label as the cover, e.g. 'NOTE TO SELF'"),
+                                Text("title", 80, "one question to the reader, e.g. 'What is one habit you could change tonight to sleep a little better?'"),
+                            ),
+                        ),
+                    ),
+                ),
     )
 }
 
 
-def get_template(key: str | None) -> CarouselTemplate | None:
-    return TEMPLATES.get(key) if key else None
+def get_template(key: str | None, slide_count: int | None = None) -> CarouselTemplate | None:
+    """The template, laid out over `slide_count` slides (None = its own slides)."""
+    template = TEMPLATES.get(key) if key else None
+    return template.sized(slide_count) if template else None
 
 
 # --- Prompting -----------------------------------------------------------------------------
@@ -425,8 +938,17 @@ def template_brief(template: CarouselTemplate) -> str:
         "own fixed layout, so fill every field below and keep inside each character limit (the boxes are a fixed "
         "size). Numbers are typical, widely accepted reference values only, never study results.",
     ]
+    first_use: dict[int, int] = {}
     for i, slide in enumerate(template.slides):
-        lines.append(f"Slide {i + 1} - {slide.purpose}")
+        layout = template.layout_of(i)
+        if layout in first_use:
+            lines.append(
+                f"Slide {i + 1} - the same layout as slide {first_use[layout] + 1} ({slide.purpose}), with its own new "
+                "point: never repeat another slide's words"
+            )
+        else:
+            first_use[layout] = i
+            lines.append(f"Slide {i + 1} - {slide.purpose}")
         lines += [f"  - {_text_line(t)}" for t in slide.fields]
         for lst in slide.lists:
             lines.append(f"  - {lst.name}: exactly {lst.count} items, each under {lst.max_chars} characters: {lst.hint}")
@@ -506,6 +1028,7 @@ def parse_template_slides(template: CarouselTemplate, raw: dict[str, Any]) -> li
                 items.append(blank)
             fields["items"] = items
         fields["image"] = None
+        fields["layout"] = template.layout_of(i)
         slides.append(template_slide(fields))
     return slides
 

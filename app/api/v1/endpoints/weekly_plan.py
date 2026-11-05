@@ -7,11 +7,11 @@ from sqlalchemy.orm import selectinload
 from app.core.deps import CurrentDoctor, DbSession
 from app.core.exceptions import PlanUpgradeRequiredError, QuotaExceededError
 from app.models.doctor import Doctor
-from app.models.enums import DayStatus, SpendAction
+from app.models.enums import DayStatus, Language, SpendAction
 from app.models.trending import TrendingTopic
 from app.models.weekly_plan import WeeklyPlan, WeeklyPlanDay
 from app.schemas.weekly_plan import MoveDayRequest, PlannedDayOut, TrendingAddedOut, WeeklyPlanOut
-from app.services.content_language import content_language
+from app.services.content_language import in_indic_script
 from app.services.providers.content_generation.registry import get_content_generation_provider
 from app.services.providers.news.registry import get_news_provider
 from app.services.usage_service import spend
@@ -59,16 +59,35 @@ async def _find_plan(db: DbSession, doctor_id: int, week_start: date) -> WeeklyP
     return result.scalar_one_or_none()
 
 
+def _not_english(plan: WeeklyPlan) -> list[WeeklyPlanDay]:
+    """Days written in another language (plans used to follow the doctor's content
+    language; they are English only now). A day whose project was started keeps its idea."""
+    return [d for d in plan.days if d.project_id is None and in_indic_script(d.topic, d.label)]
+
+
+async def _drop_not_english(db: DbSession, plan: WeeklyPlan) -> WeeklyPlan:
+    """Removes the plan's non-English days, so they are filled again in English."""
+    stale = _not_english(plan)
+    for day in stale:
+        await db.delete(day)
+    if stale:
+        await db.flush()
+        plan = await _get_plan_with_days(db, plan.id)
+    return plan
+
+
 async def _get_or_build_current_plan(db: DbSession, doctor: Doctor) -> WeeklyPlan:
     week_start = _current_week_start()
     plan = await _find_plan(db, doctor.id, week_start)
-    if plan is not None and len(plan.days) == len(_DAY_LABELS):
+    if plan is not None and len(plan.days) == len(_DAY_LABELS) and not _not_english(plan):
         return plan
     # A new doctor's first screens ask for the plan several times at once. Only one
     # request builds it (one paid news fetch); the others wait here, then read it. The
     # lock is released when the build commits or the request's transaction ends.
     await advisory_xact_lock(db, _PLAN_BUILD_LOCK, doctor.id, _PLAN_BUSY)
     plan = await _find_plan(db, doctor.id, week_start)
+    if plan is not None:
+        plan = await _drop_not_english(db, plan)
     if plan is None:
         plan = await _discover_and_build_plan(db, doctor, week_start)
     elif len(plan.days) < len(_DAY_LABELS):
@@ -175,7 +194,7 @@ async def add_trending_topic(trending_id: int, doctor: CurrentDoctor, db: DbSess
         raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.message) from exc
     series = await get_content_generation_provider().generate_topic_series(
         trending.topic, trending.description or "", doctor.specialization or "General practice", count=SERIES_LENGTH,
-        language=await content_language(db, doctor),
+        language=Language.ENGLISH.value,
     )
 
     placed: list[tuple[WeeklyPlan, WeeklyPlanDay]] = []
@@ -212,6 +231,9 @@ async def get_next_week(doctor: CurrentDoctor, db: DbSession) -> WeeklyPlanOut |
     """Next week's plan as it stands (the days a trending series put there), or null. Never
     fetches news: next week is filled when it comes round."""
     plan = await _find_plan(db, doctor.id, _current_week_start() + timedelta(days=7))
+    if plan is not None and _not_english(plan):
+        plan = await _drop_not_english(db, plan)
+        await db.commit()
     return WeeklyPlanOut.model_validate(plan) if plan and plan.days else None
 
 
@@ -228,7 +250,7 @@ async def _discover_and_build_plan(
 
     content_provider = get_content_generation_provider()
     assignments = await content_provider.generate_weekly_plan(
-        articles, specialization, day_count=len(_DAY_LABELS), language=await content_language(db, doctor)
+        articles, specialization, day_count=len(_DAY_LABELS), language=Language.ENGLISH.value
     )
 
     if plan is None:
@@ -277,7 +299,7 @@ async def regenerate_day(day_id: int, doctor: CurrentDoctor, db: DbSession) -> W
 
     provider = get_content_generation_provider()
     [idea] = await provider.generate_ideas(
-        doctor.specialization or "General practice", 1, language=await content_language(db, doctor)
+        doctor.specialization or "General practice", 1, language=Language.ENGLISH.value
     )
     day.topic, day.label, day.status = idea["topic"], idea["label"], DayStatus.SUGGESTED
     # The new idea has no source article, and any project belonged to the old idea - leave

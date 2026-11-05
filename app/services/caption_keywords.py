@@ -7,6 +7,7 @@ import re
 
 KEYWORDS_MARK = "📍"
 MAX_SUGGESTED_KEYWORDS = 5
+MAX_TOPIC_KEYWORDS = 5
 MAX_KEYWORDS = 8  # on one caption; the web's MAX_KEYWORDS (src/lib/caption.js)
 MAX_KEYWORD_LENGTH = 60
 
@@ -100,5 +101,54 @@ def location_keywords(specialization: str | None, clinic_name: str | None, clini
     return out[:MAX_SUGGESTED_KEYWORDS]
 
 
+def _hashtag_phrase(tag: str) -> str:
+    """'#HeartHealth' -> 'Heart health'; '#bp_check' -> 'Bp check'. Empty if not English."""
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", tag.strip().lstrip("#")).replace("_", " ").split()
+    phrase = " ".join(words).lower().capitalize()
+    return phrase if phrase and is_english_keyword(phrase) and len(phrase) <= MAX_KEYWORD_LENGTH - 20 else ""
+
+
+def topic_keywords(hashtags: list[str] | None, clinic_address: str | None) -> list[str]:
+    """Up to MAX_TOPIC_KEYWORDS search phrases from what the caption is about (the topics the
+    caption model tagged it with), tied to the clinic's city when there is one, e.g.
+    'Heart health Pune'."""
+    _, city = _places(clinic_address)
+    out: list[str] = []
+    for tag in hashtags or []:
+        phrase = _hashtag_phrase(tag)
+        keyword = f"{phrase} {city}" if phrase and city and city.lower() not in phrase.lower() else phrase
+        if keyword and keyword.lower() not in {k.lower() for k in out}:
+            out.append(keyword)
+    return out[:MAX_TOPIC_KEYWORDS]
+
+
+def keyword_suggestions(
+    specialization: str | None, clinic_name: str | None, clinic_address: str | None, hashtags: list[str] | None = None
+) -> list[str]:
+    """The ready-made keywords the studio offers: the doctor's location ones, then ones from
+    the caption's subject."""
+    out = location_keywords(specialization, clinic_name, clinic_address)
+    for keyword in topic_keywords(hashtags, clinic_address):
+        if keyword.lower() not in {k.lower() for k in out}:
+            out.append(keyword)
+    return out
+
+
 def keywords_line(keywords: list[str]) -> str:
     return f"{KEYWORDS_MARK} " + " | ".join(keywords) if keywords else ""
+
+
+# The old stock disclaimer (DoctorSettings' first default) in each language it was written in.
+_STOCK_DISCLAIMERS = {"educational only", "केवल शैक्षिक जानकारी के लिए", "केवळ शैक्षणिक माहितीसाठी"}
+
+
+def is_stock_disclaimer(text: str) -> bool:
+    return text.strip().lower() in _STOCK_DISCLAIMERS
+
+
+def without_stock_disclaimer(caption: str) -> str:
+    """A caption saved before the stock disclaimer was dropped, without its line."""
+    if not caption:
+        return caption
+    lines = [line for line in caption.split("\n") if not is_stock_disclaimer(line)]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()

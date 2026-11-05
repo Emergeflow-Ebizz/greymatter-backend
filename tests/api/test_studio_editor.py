@@ -76,7 +76,7 @@ async def test_workspace_has_editor_defaults(client: AsyncClient, db_session: As
     assert font in STUDIO_FONTS
     assert ws["design"] == {
         "background": {"kind": "template"}, "text_color": "auto", "font_size": 27,
-        "photo_position": "bl", "logo_position": "br", "closing_slide": True, "closing_cta": None,
+        "photo_position": "bl", "logo_position": "br", "doctor_name": True, "closing_slide": True, "closing_cta": None,
     }
     again = (await client.get(f"/api/v1/studio/projects/{project_id}", headers=headers)).json()
     assert again["design"]["font_family"] == font
@@ -118,7 +118,7 @@ async def test_save_persists_slides_caption_and_design_together(client: AsyncCli
     design = {
         "background": {"kind": "gradient", "from_color": "#0D519B", "to_color": "#78B833", "angle": 160},
         "text_color": "#FFFFFF", "font_family": "Manrope", "font_size": 32,
-        "photo_position": "br", "logo_position": "tr", "closing_slide": False, "closing_cta": "Call the clinic today",
+        "photo_position": "br", "logo_position": "tr", "doctor_name": False, "closing_slide": False, "closing_cta": "Call the clinic today",
     }
     response = await client.put(
         f"/api/v1/studio/projects/{project_id}",
@@ -430,8 +430,8 @@ async def test_text_box_size_and_style_are_saved_per_slide(client: AsyncClient, 
 
 
 _ELEMENTS = {
-    "badge": {"dx": 12.5, "dy": -4, "scale": 1.4, "hidden": False, "color": "#0E9F9A", "text": "New"},
-    "dots_2": {"dx": 0, "dy": 0, "scale": 1, "hidden": True, "color": None, "text": None},
+    "badge": {"dx": 12.5, "dy": -4, "scale": 1.4, "hidden": False, "color": "#0E9F9A", "text": "New", "font": "Poppins", "size": 22},
+    "dots_2": {"dx": 0, "dy": 0, "scale": 1, "hidden": True, "color": None, "text": None, "font": None, "size": None},
 }
 
 
@@ -523,9 +523,9 @@ async def test_a_language_version_is_written_in_that_language_not_translated(cli
     assert all(s["heading"].startswith("[Marathi] ") for s in marathi["slides"])
     assert [s.get("background_image") for s in marathi["slides"]] == [s.get("background_image") for s in english]
     assert "(Marathi)" in marathi["caption"]  # the mock writes the caption in the language it is asked for
-    # The stock disclaimer comes in the caption's language (static copy, not a translation).
-    assert marathi["caption"].endswith("केवळ शैक्षणिक माहितीसाठी")
-    assert ws["content"]["English"]["caption"].endswith("Educational only")
+    # The old stock "Educational only" disclaimer isn't added, in any language.
+    assert "शैक्षणिक" not in marathi["caption"]
+    assert "Educational only" not in ws["content"]["English"]["caption"]
 
 
 @pytest.mark.asyncio

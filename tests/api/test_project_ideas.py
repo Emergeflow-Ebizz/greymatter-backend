@@ -6,9 +6,12 @@ from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.enums import PlanTier
+from app.models.weekly_plan import WeeklyPlanDay
+from app.services.content_language import in_indic_script
 from app.services.providers.common import doctor_brief, generation_background
 from tests.api.helpers import auth_headers, register_doctor, seed_plan_definitions
 from tests.api.test_generation_grounding import _Recorder, _use
@@ -186,30 +189,56 @@ class _TopicRecorder(_Recorder):
 
 
 @pytest.mark.asyncio
-async def test_the_language_picked_for_ideas_is_remembered_for_later_ideas(client: AsyncClient, db_session: AsyncSession):
+async def test_the_picked_language_is_remembered_but_the_weekly_plan_stays_english(
+    client: AsyncClient, db_session: AsyncSession
+):
     body, headers = await _doctor(client, db_session, "ideaslang@example.com")
     assert (await client.get("/api/v1/settings", headers=headers)).json()["default_language"] == "English"
     await _set_tier(db_session, body["doctor"]["id"], PlanTier.PRO)
 
-    response = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "language": "Marathi"}, headers=headers)
+    recorder = _IdeaRecorder()
+    with _use(recorder):
+        response = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "language": "Marathi"}, headers=headers)
     assert response.status_code == 200, response.text
-    # The next create page starts on Marathi...
+    # The project's ideas are in the picked language, and the next create page starts on it...
+    assert [(name, language) for name, language, _ in recorder.calls] == [("ideas", "Marathi")]
     assert (await client.get("/api/v1/settings", headers=headers)).json()["default_language"] == "Marathi"
 
-    # ...and the weekly plan's ideas are written in it.
+    # ...but the weekly plan's ideas are always in English.
     recorder = _TopicRecorder()
     with patch("app.api.v1.endpoints.weekly_plan.get_content_generation_provider", return_value=recorder):
         plan = (await client.get("/api/v1/weekly-plan", headers=headers)).json()
         regenerated = await client.post(f"/api/v1/weekly-plan/days/{plan['days'][0]['id']}/regenerate", headers=headers)
     assert regenerated.status_code == 200, regenerated.text
-    assert [(name, language) for name, language, _ in recorder.calls] == [("plan", "Marathi"), ("day", "Marathi")]
+    assert [(name, language) for name, language, _ in recorder.calls] == [("plan", "English"), ("day", "English")]
 
-    # A plan without other languages writes them in English again.
-    await _set_tier(db_session, body["doctor"]["id"], PlanTier.FREE)
-    recorder.calls.clear()
+
+@pytest.mark.asyncio
+async def test_a_plan_built_in_marathi_earlier_is_rebuilt_in_english(client: AsyncClient, db_session: AsyncSession):
+    _, headers = await _doctor(client, db_session, "ideaslangold@example.com")
+    plan = (await client.get("/api/v1/weekly-plan", headers=headers)).json()
+    # As plans were built when they followed the doctor's language: two days in Marathi,
+    # one of which a project was already started from.
+    marathi, started = plan["days"][0]["id"], plan["days"][1]["id"]
+    project = (await client.post("/api/v1/projects", json={"name": "BP", "topic": "BP", "content_type": "Carousel"}, headers=headers))
+    assert project.status_code in (200, 201), project.text
+    await db_session.execute(update(WeeklyPlanDay).where(WeeklyPlanDay.id.in_([marathi, started]))
+                             .values(topic="रक्तदाब समजून घ्या", label="रक्तदाब"))
+    await db_session.execute(update(WeeklyPlanDay).where(WeeklyPlanDay.id == started)
+                             .values(project_id=project.json()["id"]))
+    await db_session.commit()
+
+    recorder = _TopicRecorder()
     with patch("app.api.v1.endpoints.weekly_plan.get_content_generation_provider", return_value=recorder):
-        await client.post(f"/api/v1/weekly-plan/days/{plan['days'][1]['id']}/regenerate", headers=headers)
-    assert [(name, language) for name, language, _ in recorder.calls] == [("day", "English")]
+        rebuilt = (await client.get("/api/v1/weekly-plan", headers=headers)).json()
+        again = (await client.get("/api/v1/weekly-plan", headers=headers)).json()
+
+    assert [(name, language) for name, language, _ in recorder.calls] == [("plan", "English")]  # rebuilt once
+    assert len(rebuilt["days"]) == 7 and again == rebuilt
+    by_id = {d["id"]: d for d in rebuilt["days"]}
+    assert marathi not in by_id  # replaced by an English day
+    assert by_id[started]["topic"] == "रक्तदाब समजून घ्या"  # its content was started: kept
+    assert not any(in_indic_script(d["topic"], d["label"]) for d in rebuilt["days"] if d["id"] != started)
 
 
 @pytest.mark.asyncio
