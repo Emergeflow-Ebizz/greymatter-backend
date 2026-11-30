@@ -10,6 +10,7 @@ minutes. Nothing usable is stored: the challenge id is SHA-256 hashed, the code 
 
 import hashlib
 import hmac
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -20,6 +21,8 @@ from app.core.config import settings
 from app.models.doctor import Doctor, LoginChallenge
 from app.services.email_templates import sign_in_email
 from app.services.providers.email.registry import get_email_provider
+
+logger = logging.getLogger("medscribe.email")
 
 CODE_TTL = timedelta(minutes=5)
 MAX_FAILED_ATTEMPTS = 5
@@ -75,6 +78,7 @@ async def _send_code(doctor: Doctor, code: str, device_label: str | None = None)
             to=doctor.email, subject=message.subject, text=message.text, html=message.html, images=message.images,
         )
     except Exception as exc:
+        logger.exception("Sign-in code email failed: %s: %s", type(exc).__name__, exc)
         raise TwoFactorError(
             503, "code_not_sent", "We couldn't send your sign-in code. Please try again in a moment."
         ) from exc
