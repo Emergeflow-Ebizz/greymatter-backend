@@ -20,6 +20,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from app.core.config import settings
 from app.core.db import Base, get_db
 from app.main import app
+from app.models.admin_shared import AdminSharedBase
+from app.services import admin_events
 from tests.api.helpers import fake_storage  # noqa: F401 - shared fixture, registered here so pytest finds it
 
 _TEST_DB_NAME = "medscribe_test"
@@ -42,6 +44,9 @@ def _mock_providers(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(settings, name, value)
     # No background work outside the test's own database session.
     monkeypatch.setattr(settings, "prepare_week_on_sign_in", False)
+    # Admin-panel events are written nowhere unless a test uses the test database
+    # (db_session points them there), so a unit test can never reach the dev database.
+    monkeypatch.setattr(admin_events, "_session_factory", None)
     # Plans are on, so the plan rules can be tested (test_beta_mode turns the beta back on).
     monkeypatch.setattr(settings, "beta_mode", False)
     # Generated carousel backgrounds go to in-memory storage, never the dev ./data folder.
@@ -113,8 +118,11 @@ async def test_engine() -> AsyncIterator[AsyncEngine]:
         # database was made would be missing: rebuild the schema once per test run.
         if not _schema_rebuilt:
             await conn.run_sync(Base.metadata.drop_all)
+            await conn.run_sync(AdminSharedBase.metadata.drop_all)
             _schema_rebuilt = True
         await conn.run_sync(Base.metadata.create_all)
+        # The admin panel's tables (its migrations make them in a real database).
+        await conn.run_sync(AdminSharedBase.metadata.create_all)
         # create_all skips enum types that already exist, so a value added since the test
         # database was created (as a migration would) has to be added here too.
         for name, values in _enum_types().items():
@@ -131,8 +139,11 @@ async def db_session(test_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
     async with test_engine.begin() as conn:
         for table in reversed(Base.metadata.sorted_tables):
             await conn.execute(table.delete())
+        for table in AdminSharedBase.metadata.sorted_tables:
+            await conn.execute(table.delete())
 
     session_factory = async_sessionmaker(test_engine, expire_on_commit=False, class_=AsyncSession)
+    admin_events.use_session_factory(session_factory)
     async with session_factory() as session:
         yield session
 

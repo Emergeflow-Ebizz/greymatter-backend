@@ -18,6 +18,8 @@ from datetime import timedelta
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+logger = logging.getLogger("medscribe.email")
+
 from app.models.doctor import SignupChallenge
 from app.services.email_templates import verification_email
 from app.services.providers.email.registry import get_email_provider

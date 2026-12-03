@@ -78,6 +78,13 @@ class ContentProject(TimestampMixin, Base):
         """The designed template the carousel is made in (carousel_templates.py), if any."""
         return self.template.layout if self.template is not None else None
 
+    @property
+    def template_design(self) -> list[str]:
+        """The storage keys of the uploaded design the carousel is laid over, if any."""
+        if self.template is None or self.template.layout:
+            return []
+        return list(self.template.design_pages or [])
+
 
 class ContentAsset(Base):
     __tablename__ = "content_assets"

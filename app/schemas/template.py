@@ -14,3 +14,5 @@ class TemplateOut(BaseModel):
     unlocked: bool
     layout: str | None = None
     """A designed carousel template's key, or None for a plain one."""
+    design_pages: list[str] = []
+    """An uploaded design's page images, in order (page 1 = the cover). Empty for none."""

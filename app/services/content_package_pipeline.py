@@ -55,6 +55,7 @@ async def generate_project_content(
     carousel_template: CarouselTemplate | None = None,
     video_seconds: int = DEFAULT_VIDEO_SECONDS,
     slide_count: int = DEFAULT_CAROUSEL_SLIDES,
+    carousel_backgrounds: bool = True,
 ) -> tuple[dict[AssetKey, dict], CarouselDraft | None]:
     """Exactly one content-generation call for the whole project (the text and every image
     spec its assets need), then the images in parallel - never a separate text-model call
@@ -72,7 +73,8 @@ async def generate_project_content(
 
     post_specs = [package.post_image_spec] if AssetKey.POST in parts and package.post_image_spec else []
     url_specs = [*package.generic_image_specs, *post_specs]
-    panoramas = package.carousel_image_specs if AssetKey.CAROUSEL in parts else []
+    # carousel_backgrounds=False: an uploaded design goes behind the slides instead.
+    panoramas = package.carousel_image_specs if AssetKey.CAROUSEL in parts and carousel_backgrounds else []
 
     async def no_urls() -> list[str]:
         return []

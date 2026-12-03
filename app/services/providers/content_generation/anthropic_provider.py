@@ -9,6 +9,7 @@ from typing import Any
 import anthropic
 
 from app.models.enums import AssetKey, Language
+from app.services import admin_events
 from app.services.providers.common import (
     IMAGE_ASPECT_RATIO,
     PANORAMA_ASPECT,
@@ -503,23 +504,38 @@ class AnthropicContentProvider(ContentGenerationProvider):
         ]
         content.append({"type": "text", "text": f"{prompt}\n\nRespond by calling the `{tool_name}` tool."})
 
-        response = await self._client.messages.create(
-            model=self._model,
-            max_tokens=max_tokens,
-            system=_SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": content}],
-            tools=[{"name": tool_name, "description": description, "input_schema": input_schema}],
-            tool_choice={"type": "auto", "disable_parallel_tool_use": True},
-        )
+        try:
+            response = await self._client.messages.create(
+                model=self._model,
+                max_tokens=max_tokens,
+                system=_SYSTEM_PROMPT,
+                messages=[{"role": "user", "content": content}],
+                tools=[{"name": tool_name, "description": description, "input_schema": input_schema}],
+                tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+            )
+        except Exception as exc:
+            await admin_events.record_text_call(
+                provider="anthropic", model=self._model, operation=tool_name, error=admin_events.error_note(exc)
+            )
+            raise
 
+        error: AnthropicGenerationError | None = None
         for block in response.content:
             if block.type == "tool_use" and block.name == tool_name:
+                await admin_events.record_text_call(
+                    provider="anthropic", model=self._model, operation=tool_name, usage=getattr(response, "usage", None)
+                )
                 return block.input
         if response.stop_reason == "refusal":
-            raise AnthropicGenerationError(f"Claude declined the '{tool_name}' request")
-        if response.stop_reason == "max_tokens":
-            raise AnthropicGenerationError(f"Claude ran out of tokens before finishing '{tool_name}'")
-        raise AnthropicGenerationError(f"Anthropic response did not include the expected '{tool_name}' tool call")
+            error = AnthropicGenerationError(f"Claude declined the '{tool_name}' request")
+        elif response.stop_reason == "max_tokens":
+            error = AnthropicGenerationError(f"Claude ran out of tokens before finishing '{tool_name}'")
+        else:
+            error = AnthropicGenerationError(f"Anthropic response did not include the expected '{tool_name}' tool call")
+        await admin_events.record_text_call(
+            provider="anthropic", model=self._model, operation=tool_name, usage=getattr(response, "usage", None), error=str(error)
+        )
+        raise error
 
     async def _proofread(self, result: dict[str, Any], language: str) -> dict[str, Any]:
         """A native-editor pass over every patient-facing line of a Hindi or Marathi answer:

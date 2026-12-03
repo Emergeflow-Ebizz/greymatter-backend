@@ -1,4 +1,5 @@
 from sqlalchemy import Boolean, Enum, String
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.db import Base
@@ -18,3 +19,7 @@ class Template(Base):
     are generated and drawn in that design. None = a plain library entry."""
     active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     """Retired templates stay for the projects that used them but aren't offered again."""
+    design_pages: Mapped[list[str] | None] = mapped_column(JSONB(none_as_null=True))
+    """An uploaded design (app/services/template_designs.py): the storage keys of its page
+    images, in order. A carousel made with it gets page 1 behind its cover and the other
+    pages, in turn, behind the rest. Uploaded by the admin panel; never with a layout."""

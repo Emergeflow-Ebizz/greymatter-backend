@@ -70,6 +70,7 @@ from app.services.providers.storage.registry import get_storage_provider
 from app.services.carousel_templates import get_template
 from app.services.brand_colours import doctor_colours, in_brand_colours
 from app.services.studio_design import brand_background, default_design
+from app.services import admin_events
 from app.services.usage_service import require_tier, spend
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,7 @@ async def _get_owned_project(db: DbSession, doctor_id: int, project_id: int) -> 
     project = result.scalar_one_or_none()
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    admin_events.attribute(project_id=project.id)
     return project
 
 
@@ -129,7 +131,7 @@ async def _check_choices(
         template = result.scalar_one_or_none()
         if template is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
-        if template.layout and not {ContentType.CAROUSEL, ContentType.ALL} & set(body.content_types):
+        if (template.layout or template.design_pages) and not {ContentType.CAROUSEL, ContentType.ALL} & set(body.content_types):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"{template.name} is a carousel template: include Carousel (or All) in the content.",
@@ -208,6 +210,7 @@ async def _get_owned_draft(db: DbSession, doctor_id: int, project_id: int) -> Co
     )
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Draft not found")
+    admin_events.attribute(project_id=project.id)
     if project.draft_state is None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This project has already been created.")
     return project
@@ -420,6 +423,7 @@ async def _generate_all_assets(db: DbSession, project: ContentProject) -> list[s
         carousel_template=get_template(project.template_layout, project.slide_count),
         video_seconds=project.video_seconds or DEFAULT_VIDEO_SECONDS,
         slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
+        carousel_backgrounds=not project.template_design,
     )
 
     if AssetKey.CAPTION in content_by_key:
@@ -540,6 +544,7 @@ async def _fill_asset(
             content_provider, image_provider, project.topic, content_types_label(project.content_types), project.audience, project.tone,
             reference_images=references, language=language, background=background,
             template=get_template(project.template_layout, project.slide_count), slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
+            backgrounds=not project.template_design,
         )
         asset.content = await attach_backgrounds(db, project, draft)
         asset.status = AssetStatus.READY
@@ -795,6 +800,17 @@ async def approve_content(project_id: int, doctor: CurrentDoctor, db: DbSession)
     return await _project_out(db, doctor.id, project.id)
 
 
+# The short content labels the admin panel's publishing history filters on.
+_PUBLISHED_CONTENT_LABEL = {
+    ContentType.CAROUSEL: "carousel",
+    ContentType.SINGLE_POST: "post",
+    ContentType.REEL_CONTENT: "reel",
+    ContentType.VIDEO_SCRIPT: "script",
+    ContentType.IMAGES: "images",
+    ContentType.ALL: "all",
+}
+
+
 @router.post("/{project_id}/export", response_model=ProjectOut)
 async def export_project(project_id: int, body: ExportRequest, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
     project = await _get_owned_project(db, doctor.id, project_id)
@@ -802,11 +818,31 @@ async def export_project(project_id: int, body: ExportRequest, doctor: CurrentDo
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Approve content before exporting")
 
     social_provider = get_social_publish_provider()
+    content_type = _PUBLISHED_CONTENT_LABEL.get(project.content_type, project.content_type.value.lower())
     for destination in body.destinations:
         if destination == "device":
+            await admin_events.record_publish(
+                doctor_id=doctor.id, project_id=project.id, destination="device", content_type=content_type,
+                status="downloaded",
+            )
             continue
-        for asset in project.assets:
-            await social_provider.publish_asset(doctor.id, destination, {"id": asset.id, "content": asset.content})
+        remote_ids: list[str] = []
+        try:
+            for asset in project.assets:
+                result = await social_provider.publish_asset(doctor.id, destination, {"id": asset.id, "content": asset.content})
+                if result.get("remote_id"):
+                    remote_ids.append(str(result["remote_id"]))
+        except Exception as exc:
+            # The admin's publishing history and failure alert need the failed attempt too.
+            await admin_events.record_publish(
+                doctor_id=doctor.id, project_id=project.id, destination=destination, content_type=content_type,
+                status="failed", remote_id=remote_ids[0] if remote_ids else None, error=admin_events.error_note(exc),
+            )
+            raise
+        await admin_events.record_publish(
+            doctor_id=doctor.id, project_id=project.id, destination=destination, content_type=content_type,
+            status="published", remote_id=remote_ids[0] if remote_ids else None,
+        )
 
     project.status = ProjectStatus.EXPORTED
     await db.commit()

@@ -51,6 +51,7 @@ async def build_carousel_draft(
     background: str = "",
     template: CarouselTemplate | None = None,
     slide_count: int = DEFAULT_CAROUSEL_SLIDES,
+    backgrounds: bool = True,
 ) -> CarouselDraft:
     """One text-model call for the slide copy and the background panorama specs, then one
     parallel image-provider call for the panoramas - never a text-model round trip per slide.
@@ -64,7 +65,8 @@ async def build_carousel_draft(
         topic, content_type, audience, tone, slide_count=slide_count, reference_images=reference_images, language=language,
         background=background,
     )
-    rendered = await image_provider.render_images(carousel.image_specs) if carousel.image_specs else []
+    # backgrounds=False: an uploaded design goes behind the slides, so no AI panoramas are paid for.
+    rendered = await image_provider.render_images(carousel.image_specs) if carousel.image_specs and backgrounds else []
     return CarouselDraft(slides=slides_content(carousel.slides), backgrounds=rendered)
 
 
@@ -136,8 +138,14 @@ async def store_picture(db: AsyncSession, project: ContentProject, image: Render
 
 async def attach_backgrounds(db: AsyncSession, project: ContentProject, draft: CarouselDraft) -> dict:
     """Files the draft's panoramas in the studio library and lays them behind its slides,
-    and puts a template's pictures in their boxes. Returns the carousel asset's content."""
-    layout = await store_backgrounds(db, project, draft.backgrounds, len(draft.slides))
+    and puts a template's pictures in their boxes. Returns the carousel asset's content.
+    A carousel made with an uploaded design gets the design's pages behind it instead."""
+    from app.services.template_designs import attach_design  # avoids an import cycle
+
+    if project.template_design:
+        layout = await attach_design(db, project, project.template_design, len(draft.slides))
+    else:
+        layout = await store_backgrounds(db, project, draft.backgrounds, len(draft.slides))
     slides = with_backgrounds(draft.slides, layout)
     for index, image in draft.pictures:
         row = await store_picture(db, project, image)

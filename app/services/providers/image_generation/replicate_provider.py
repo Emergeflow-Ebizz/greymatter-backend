@@ -6,6 +6,7 @@ import uuid
 
 import httpx
 
+from app.services import admin_events
 from app.services.providers.common import IMAGE_ASPECT_RATIO, ImageSpec, RenderedImage
 from app.services.providers.image_generation.base import ImageGenerationError, ImageGenerationProvider
 from app.services.providers.storage.registry import get_storage_provider
@@ -110,7 +111,15 @@ class ReplicateFluxImageProvider(ImageGenerationProvider):
         return list(await asyncio.gather(*(self._render_one(spec) for spec in specs)))
 
     async def _render_one(self, spec: ImageSpec) -> RenderedImage:
-        temp_url = await self._run_flux(spec)
+        try:
+            temp_url = await self._run_flux(spec)
+        except Exception as exc:
+            await admin_events.record_image_call(
+                provider="replicate", model=self._model, images=0, error=admin_events.error_note(exc)
+            )
+            raise
+        # Replicate bills for the prediction once it has run, even if the download below fails.
+        await admin_events.record_image_call(provider="replicate", model=self._model, images=1)
         return RenderedImage(data=await self._with_retries("download", lambda: self._download(temp_url)), content_type="image/jpeg")
 
     async def _with_retries(self, what: str, call):
