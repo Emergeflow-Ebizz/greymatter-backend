@@ -143,8 +143,9 @@ async def _workspace(db: DbSession, doctor: Doctor, project_id: int) -> StudioWo
     query = select(Template).where(Template.category == _template_category(project)).order_by(Template.id)
     # A designed template's slides are its layout: it is the only one offered. A plain
     # carousel is offered the plain entries (a designed one needs its own content).
-    query = query.where(Template.id == project.template_id) if layout else query.where(
-        Template.active.is_(True), Template.layout.is_(None)
+    # An uploaded design, like a designed template, is chosen when the project is created.
+    query = query.where(Template.id == project.template_id) if layout or project.template_design else query.where(
+        Template.active.is_(True), Template.layout.is_(None), Template.design_pages.is_(None)
     )
     templates = (await db.execute(query)).scalars().all()
     return StudioWorkspaceOut(
@@ -204,7 +205,7 @@ async def save_studio(project_id: int, body: StudioSaveRequest, doctor: CurrentD
         template = await db.get(Template, body.template_id)
         if template is None or template.category != _template_category(project):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found for this project")
-        if template.layout or project.template_layout:
+        if template.layout or project.template_layout or template.design_pages or project.template_design:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="A designed template is chosen when the project is created: its slides are made in that layout.",

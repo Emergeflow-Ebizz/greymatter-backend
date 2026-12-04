@@ -13,6 +13,7 @@ import logging
 from app.core.config import settings
 from app.core.db import AsyncSessionLocal
 from app.models.doctor import Doctor
+from app.services import admin_events
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +32,7 @@ def prepare_week(doctor_id: int) -> None:
 
 
 async def _run(job, doctor_id: int) -> None:
+    admin_events.attribute(doctor_id=doctor_id)
     try:
         async with AsyncSessionLocal() as db:
             doctor = await db.get(Doctor, doctor_id)

@@ -78,6 +78,10 @@ class Settings(BaseSettings):
     ai_concurrent_generations: int = 2
     """AI calls one doctor can have running at once."""
 
+    # Shared secret the admin panel's backend sends (X-Internal-Key) to call /internal/*,
+    # e.g. to retry a project's failed generation. Empty switches those endpoints off.
+    internal_api_key: str = ""
+
     # Where doctors open the web app. Shown to mobile users when they try a web-only
     # feature (the Content Studio), so the message can tell them where to sign in.
     web_app_url: str = "http://localhost:3000"

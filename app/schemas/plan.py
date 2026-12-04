@@ -12,6 +12,13 @@ class PlanOut(BaseModel):
     storage_gb: int
     price_inr: float
     unlocked_template_tiers: list[PlanTier]
+    display_name: str | None = None
+    """The plan's name as set in the admin panel; None means use the tier's own name."""
+    features: list[str] = []
+    """Benefit lines set in the admin panel, e.g. 'Priority generation'."""
+    available: bool = True
+    """False: the admin has stopped offering this plan. Doctors already on it keep it, but
+    nobody can sign up for or move to it."""
 
 
 class UsageOut(BaseModel):

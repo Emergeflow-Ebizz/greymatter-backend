@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import anthropic
 
+from app.services import admin_events
 from app.services.content_language import in_indic_script
 from app.services.providers.common import NewsArticle
 from app.services.providers.news.base import NewsProvider, NewsProviderError
@@ -127,7 +128,13 @@ class ClaudeNewsProvider(NewsProvider):
                     cache_control={"type": "ephemeral"},
                 )
             except anthropic.APIError as exc:
+                await admin_events.record_text_call(
+                    provider="anthropic", model=self._model, operation="news_search", error=admin_events.error_note(exc)
+                )
                 raise NewsProviderError(f"Couldn't search the news right now ({type(exc).__name__}). Try again shortly.") from exc
+            await admin_events.record_text_call(
+                provider="anthropic", model=self._model, operation="news_search", usage=getattr(response, "usage", None)
+            )
             _collect_results(response.content, found)
             submit = next((b for b in response.content if b.type == "tool_use" and b.name == _SUBMIT_TOOL), None)
             if submit is not None:

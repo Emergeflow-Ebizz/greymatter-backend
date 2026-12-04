@@ -7,6 +7,7 @@ from app.core.features import content_type_offered
 from app.models.enums import PlanTier
 from app.models.template import Template
 from app.schemas.template import TemplateOut
+from app.services.template_designs import design_urls
 from app.services.usage_service import get_plan_definition
 
 router = APIRouter(prefix="/templates", tags=["templates"])
@@ -28,6 +29,7 @@ async def list_templates(doctor: CurrentDoctor, db: DbSession) -> list[TemplateO
             description=t.description,
             unlocked=settings.beta_mode or t.required_tier in unlocked_tiers,
             layout=t.layout,
+            design_pages=[] if t.layout else design_urls(t),
         )
         for t in result.scalars().all()
         # Templates of a switched-off content type (app/core/features.py) aren't offered.

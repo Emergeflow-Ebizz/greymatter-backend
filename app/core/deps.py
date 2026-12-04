@@ -12,6 +12,7 @@ from app.core.db import get_db
 from app.core.exceptions import WebOnlyFeatureError
 from app.core.security import decode_token
 from app.models.doctor import Doctor, DoctorSession
+from app.services import admin_events
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login", auto_error=False)
 
@@ -56,6 +57,8 @@ async def get_current_doctor(
     revoked = session_result.scalar_one_or_none()
     if revoked is None or revoked:
         raise _CREDENTIALS_ERROR
+    # AI calls made while serving this request are reported to the admin panel under this doctor.
+    admin_events.attribute(doctor_id=doctor.id)
     return doctor
 
 

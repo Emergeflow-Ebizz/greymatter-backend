@@ -133,5 +133,6 @@ def fake_storage():
         patch("app.schemas.studio.get_storage_provider", return_value=provider),
         patch("app.api.v1.endpoints.projects.get_storage_provider", return_value=provider),
         patch("app.services.carousel_generation.get_storage_provider", return_value=provider),
+        patch("app.services.template_designs.get_storage_provider", return_value=provider),
     ):
         yield provider

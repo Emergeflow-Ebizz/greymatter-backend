@@ -3,9 +3,11 @@ import logging
 from fastapi import APIRouter, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
 
 from app.core.config import settings
 from app.core.deps import CurrentDoctor, DbSession
+from app.models.admin_shared import PlanSettings
 from app.models.billing import PaymentWebhookEvent
 from app.models.doctor import Doctor
 from app.models.enums import PlanTier
@@ -15,13 +17,13 @@ from app.services.providers.payment.base import PaymentsUnavailableError, Webhoo
 from app.services.providers.payment.registry import get_payment_provider
 from app.services.usage_service import get_or_create_quota, get_plan_definition
 
-router = APIRouter(tags=["plans"])
 logger = logging.getLogger(__name__)
+router = APIRouter(tags=["plans"])
 
 BETA_PLANS_MESSAGE = "Plans and billing are disabled for beta testers. Every feature is open during the beta."
 
 
-def _to_plan_out(plan: PlanDefinition) -> PlanOut:
+def _to_plan_out(plan: PlanDefinition, extra: PlanSettings | None = None) -> PlanOut:
     return PlanOut(
         tier=plan.tier,
         monthly_credits=plan.monthly_credits,
@@ -29,13 +31,30 @@ def _to_plan_out(plan: PlanDefinition) -> PlanOut:
         storage_gb=plan.storage_gb,
         price_inr=float(plan.price_inr),
         unlocked_template_tiers=[PlanTier(t) for t in plan.unlocked_template_tiers.split(",")],
+        display_name=extra.display_name if extra else None,
+        features=[str(f) for f in (extra.features or [])] if extra else [],
+        available=extra.is_available if extra else True,
     )
+
+
+async def _admin_plan_settings(db: DbSession) -> dict[str, PlanSettings]:
+    """The admin panel's settings per tier. Empty (every plan offered, no extra features)
+    where the admin's table doesn't exist, e.g. a database the admin service hasn't
+    migrated: the savepoint keeps that failure from spoiling the rest of the request."""
+    try:
+        async with db.begin_nested():
+            rows = (await db.execute(select(PlanSettings))).scalars().all()
+    except DBAPIError:
+        logger.warning("Couldn't read the admin's plan settings; showing every plan", exc_info=True)
+        return {}
+    return {row.tier: row for row in rows}
 
 
 @router.get("/plans", response_model=list[PlanOut])
 async def list_plans(db: DbSession) -> list[PlanOut]:
     result = await db.execute(select(PlanDefinition))
-    return [_to_plan_out(p) for p in result.scalars().all()]
+    extras = await _admin_plan_settings(db)
+    return [_to_plan_out(p, extras.get(p.tier.value)) for p in result.scalars().all()]
 
 
 @router.get("/plans/usage", response_model=UsageOut)
@@ -61,6 +80,9 @@ async def checkout(body: CheckoutRequest, doctor: CurrentDoctor, db: DbSession) 
     the one exception is the mock provider, which exists in development only."""
     if settings.beta_mode:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=BETA_PLANS_MESSAGE)
+    extra = (await _admin_plan_settings(db)).get(body.target_tier.value)
+    if extra is not None and not extra.is_available and doctor.plan_tier != body.target_tier:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This plan isn't available right now. Choose another plan.")
     provider = get_payment_provider()
     if provider.name == "mock" and not settings.is_development:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Payments aren't available yet.")

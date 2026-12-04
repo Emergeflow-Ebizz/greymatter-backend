@@ -10,6 +10,7 @@ to use them, 5 wrong guesses, resend after 60 seconds (3 times), at most 5 sign-
 email address per 15 minutes, and only hashes stored.
 """
 
+import logging
 import secrets
 from datetime import timedelta
 
@@ -35,6 +36,8 @@ from app.services.two_factor import (
     use_attempt,
 )
 
+logger = logging.getLogger("medscribe.email")
+
 CODE_TTL = timedelta(minutes=10)
 
 
@@ -52,6 +55,7 @@ async def _send_code(email: str, name: str, code: str, existing_account: bool = 
             to=email, subject=message.subject, text=message.text, html=message.html, images=message.images,
         )
     except Exception as exc:
+        logger.exception("Verification code email failed: %s: %s", type(exc).__name__, exc)
         raise TwoFactorError(
             503, "code_not_sent", "We couldn't send your verification code. Please check the email address and try again."
         ) from exc
