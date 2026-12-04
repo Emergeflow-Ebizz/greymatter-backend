@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
+from app.core.rate_limit import AI_GUARD
 from app.core.deps import CurrentDoctor, DbSession
 from app.core.exceptions import PlanUpgradeRequiredError, QuotaExceededError
 from app.models.doctor import Doctor
@@ -136,7 +137,7 @@ def _planned(days: list[tuple[WeeklyPlan, WeeklyPlanDay]]) -> list[PlannedDayOut
     ]
 
 
-@router.post("/trending/{trending_id}", response_model=TrendingAddedOut)
+@router.post("/trending/{trending_id}", response_model=TrendingAddedOut, dependencies=[AI_GUARD])
 async def add_trending_topic(trending_id: int, doctor: CurrentDoctor, db: DbSession) -> TrendingAddedOut:
     """Plans a 7-day series on a trending topic: seven daily angles on the story (day 1
     explains the news itself), on the next seven open days from today. Days already done
@@ -289,7 +290,7 @@ async def accept_day(day_id: int, doctor: CurrentDoctor, db: DbSession) -> Weekl
     return await _get_current_week_out(db, doctor.id, day.plan_id)
 
 
-@router.post("/days/{day_id}/regenerate", response_model=WeeklyPlanOut)
+@router.post("/days/{day_id}/regenerate", response_model=WeeklyPlanOut, dependencies=[AI_GUARD])
 async def regenerate_day(day_id: int, doctor: CurrentDoctor, db: DbSession) -> WeeklyPlanOut:
     day = await _get_owned_day(db, doctor.id, day_id)
     try:
@@ -308,6 +309,8 @@ async def regenerate_day(day_id: int, doctor: CurrentDoctor, db: DbSession) -> W
     day.source_title = day.source_description = day.source_url = day.source_name = None
     day.source_published_at = None
     day.project_id = None
+    # Nor is it part of a trending series any more.
+    day.trend_id = None
     await db.commit()
     return await _get_current_week_out(db, doctor.id, day.plan_id)
 

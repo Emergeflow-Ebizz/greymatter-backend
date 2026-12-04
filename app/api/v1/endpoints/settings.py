@@ -3,6 +3,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from app.core.deps import CurrentDoctor, DbSession
+from app.core.features import content_type_offered
 from app.models.doctor import Doctor
 from app.models.enums import ContentType, Language, PlanTier
 from app.models.settings import DoctorSettings
@@ -30,6 +31,12 @@ async def update_settings(body: DoctorSettingsUpdate, doctor: CurrentDoctor, db:
         fields["default_language"] = _normalize_languages([fields["default_language"]], doctor)[-1]
     if fields.get("default_content_type") is not None:
         fields["default_content_type"] = _normalize_content_type(fields["default_content_type"])
+        # A switched-off type can't be picked as the default; one already saved stays.
+        chosen = fields["default_content_type"]
+        if chosen != settings_row.default_content_type and not content_type_offered(ContentType(chosen)):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=f"{chosen} is not offered right now. Choose another format.",
+            )
     if fields.get("brand_preferences") is not None:
         fields["brand_preferences"] = _normalize_brand(fields["brand_preferences"])
     for field, value in fields.items():

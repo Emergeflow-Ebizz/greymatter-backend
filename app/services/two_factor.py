@@ -13,7 +13,7 @@ import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -139,7 +139,8 @@ async def _open_challenge(db: AsyncSession, challenge_id: str) -> LoginChallenge
 
 
 async def resend_code(db: AsyncSession, challenge_id: str) -> LoginChallenge:
-    """New code, new 5-minute window, attempts reset - after the cooldown, a few times."""
+    """New code, new 5-minute window - after the cooldown, a few times. The wrong-guess
+    budget is the challenge's, not the code's: a resend never gives more guesses."""
     challenge = await _open_challenge(db, challenge_id)
     next_allowed = challenge.last_sent_at + RESEND_COOLDOWN
     if _now() < next_allowed:
@@ -153,7 +154,6 @@ async def resend_code(db: AsyncSession, challenge_id: str) -> LoginChallenge:
     now = _now()
     challenge.code_hash = _hash_code(challenge.challenge_hash, code)
     challenge.expires_at = now + CODE_TTL
-    challenge.failed_attempts = 0
     challenge.sends += 1
     challenge.last_sent_at = now
     try:
@@ -165,27 +165,77 @@ async def resend_code(db: AsyncSession, challenge_id: str) -> LoginChallenge:
     return challenge
 
 
+async def use_attempt(
+    db: AsyncSession, challenge, code: str, *, ended_message: str, locked_message: str
+) -> None:
+    """Checks `code` against a LoginChallenge or SignupChallenge, atomically.
+
+    Every guess first takes one attempt from the challenge's budget in a single UPDATE, so
+    guesses sent at the same time are counted one by one (the row stays locked until this
+    request commits) and no more than MAX_FAILED_ATTEMPTS are ever compared. A right code
+    marks the challenge used in a second conditional UPDATE, so two requests can't both
+    redeem it. Wrong-guess paths commit before raising; a right one leaves the commit to
+    the caller, which issues tokens or creates the account in the same transaction."""
+    model = type(challenge)
+    used = await db.scalar(
+        update(model)
+        .where(model.id == challenge.id, model.consumed_at.is_(None))
+        .values(failed_attempts=model.failed_attempts + 1)
+        .returning(model.failed_attempts)
+        .execution_options(synchronize_session=False)
+    )
+    if used is None:
+        await db.rollback()
+        raise TwoFactorError(400, "challenge_invalid", ended_message)
+
+    async def lock() -> None:
+        await db.execute(
+            update(model).where(model.id == challenge.id).values(consumed_at=_now())
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+        raise TwoFactorError(429, "too_many_attempts", locked_message)
+
+    if used > MAX_FAILED_ATTEMPTS:
+        await lock()
+
+    entered = "".join(code.split())
+    right = len(entered) == 6 and entered.isdigit() and hmac.compare_digest(
+        _hash_code(challenge.challenge_hash, entered), challenge.code_hash
+    )
+    if not right:
+        left = MAX_FAILED_ATTEMPTS - used
+        if left <= 0:
+            await lock()
+        await db.commit()
+        raise TwoFactorError(
+            400, "code_incorrect", f"That code isn't right. {left} attempt{'s' if left != 1 else ''} left."
+        )
+
+    now = _now()
+    redeemed = await db.scalar(
+        update(model)
+        .where(model.id == challenge.id, model.consumed_at.is_(None))
+        .values(consumed_at=now)
+        .returning(model.id)
+        .execution_options(synchronize_session=False)
+    )
+    if redeemed is None:
+        await db.rollback()
+        raise TwoFactorError(400, "challenge_invalid", ended_message)
+    # Keep the loaded object in step with the row (the UPDATEs above bypassed it).
+    challenge.failed_attempts, challenge.consumed_at = used, now
+
+
 async def verify_challenge(db: AsyncSession, challenge_id: str, code: str) -> LoginChallenge:
     """Marks the challenge used and returns it; the caller issues tokens (and commits).
     Every failure path commits its own state change before raising."""
     challenge = await _open_challenge(db, challenge_id)
     if _now() >= challenge.expires_at:
         raise TwoFactorError(400, "code_expired", "This code has expired. Request a new one.")
-
-    entered = "".join(code.split())
-    if not (len(entered) == 6 and entered.isdigit()) or not hmac.compare_digest(
-        _hash_code(challenge.challenge_hash, entered), challenge.code_hash
-    ):
-        challenge.failed_attempts += 1
-        left = MAX_FAILED_ATTEMPTS - challenge.failed_attempts
-        if left <= 0:
-            challenge.consumed_at = _now()  # locked: the password step has to be repeated
-            await db.commit()
-            raise TwoFactorError(429, "too_many_attempts", "Too many incorrect codes. Please sign in again.")
-        await db.commit()
-        raise TwoFactorError(
-            400, "code_incorrect", f"That code isn't right. {left} attempt{'s' if left != 1 else ''} left."
-        )
-
-    challenge.consumed_at = _now()
+    await use_attempt(
+        db, challenge, code,
+        ended_message="This sign-in has ended. Please sign in again.",
+        locked_message="Too many incorrect codes. Please sign in again.",
+    )
     return challenge

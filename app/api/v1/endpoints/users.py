@@ -1,12 +1,20 @@
+import logging
+
 from fastapi import APIRouter, File, UploadFile
 from sqlalchemy import select
 
 from app.core.deps import CurrentDoctor, DbSession
+from app.core.exceptions import ReauthRequiredError
+from app.core.rate_limit import limit
+from app.core.security import verify_password
+from app.services.email_templates import two_factor_off_email
+from app.services.providers.email.registry import get_email_provider
 from app.models.doctor import DoctorSession
 from app.schemas.doctor import DoctorProfile, DoctorProfileUpdate, SecuritySettingsUpdate, SessionOut
 from app.services.image_uploads import delete_stored_image, store_uploaded_image
 
 router = APIRouter(prefix="/users/me", tags=["profile"])
+logger = logging.getLogger(__name__)
 
 _MAX_IMAGE_UPLOAD_BYTES = 5 * 1024 * 1024
 
@@ -38,7 +46,7 @@ async def upload_photo(doctor: CurrentDoctor, db: DbSession, file: UploadFile = 
     doctor.photo_url = await _store_doctor_image(doctor.id, "doctor-photos", file)
     await db.commit()
     await db.refresh(doctor)
-    await delete_stored_image(old_key)
+    await delete_stored_image(old_key, f"doctor-photos/{doctor.id}/")
     return DoctorProfile.model_validate(doctor)
 
 
@@ -48,16 +56,33 @@ async def upload_logo(doctor: CurrentDoctor, db: DbSession, file: UploadFile = F
     doctor.logo_url = await _store_doctor_image(doctor.id, "clinic-logos", file)
     await db.commit()
     await db.refresh(doctor)
-    await delete_stored_image(old_key)
+    await delete_stored_image(old_key, f"clinic-logos/{doctor.id}/")
     return DoctorProfile.model_validate(doctor)
 
 
 @router.patch("/security", response_model=DoctorProfile)
 async def update_security(body: SecuritySettingsUpdate, doctor: CurrentDoctor, db: DbSession) -> DoctorProfile:
-    for field, value in body.model_dump(exclude_unset=True).items():
+    """Turning two-factor sign-in off needs the current password (a stolen access token alone
+    can't weaken the account), and the doctor is emailed about it. Turning things on doesn't."""
+    changes = body.model_dump(exclude_unset=True)
+    password = changes.pop("current_password", None)
+    turning_2fa_off = changes.get("two_factor_enabled") is False and doctor.two_factor_enabled
+    if turning_2fa_off:
+        await limit("password-check", str(doctor.id), 5, 15 * 60)
+        if not password or not verify_password(password, doctor.hashed_password):
+            raise ReauthRequiredError("Enter your current password to turn off two-factor sign-in.")
+    for field, value in changes.items():
         setattr(doctor, field, value)
     await db.commit()
     await db.refresh(doctor)
+    if turning_2fa_off:
+        try:
+            message = two_factor_off_email(doctor.name)
+            await get_email_provider().send(
+                to=doctor.email, subject=message.subject, text=message.text, html=message.html, images=message.images,
+            )
+        except Exception:
+            logger.warning("Couldn't send the two-factor-off notice to doctor %s", doctor.id)
     return DoctorProfile.model_validate(doctor)
 
 

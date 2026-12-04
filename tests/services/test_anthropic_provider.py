@@ -37,6 +37,11 @@ _PACKAGE_INPUT = {
 }
 
 
+def _system_text(kwargs) -> str:
+    """The system prompt's text: it is sent as cached text blocks."""
+    return "".join(block["text"] for block in kwargs["system"])
+
+
 def _tool_response(tool_name: str, tool_input: dict, stop_reason: str = "tool_use"):
     block = SimpleNamespace(type="tool_use", name=tool_name, input=tool_input)
     return SimpleNamespace(content=[block], stop_reason=stop_reason)
@@ -169,7 +174,7 @@ async def test_every_call_sends_the_shared_system_prompt():
 
     await provider.generate_caption("Blood pressure basics", "English")
 
-    system = client.messages.create.await_args.kwargs["system"]
+    system = _system_text(client.messages.create.await_args.kwargs)
     assert len(system) > 100
     assert "patient" in system.lower()
     assert "never" in system.lower()  # safety constraints are present, not just a role blurb
@@ -274,11 +279,11 @@ async def test_script_prompt_carries_language_word_limit_and_background():
     kwargs = client.messages.create.await_args_list[0].kwargs  # [1] is the Hindi proofread
     prompt = kwargs["messages"][0]["content"][-1]["text"]
     assert "spoken text in Hindi" in prompt and "about 130 spoken words" in prompt
-    assert prompt.startswith("Background:\nThe content plan the doctor approved.")
+    assert prompt.startswith("Background:\n<background>The content plan the doctor approved.")
     assert "in your own words:\nLead with the monsoon." in prompt
     assert "The news article this topic came from." in prompt and "Dengue cases rise" in prompt
     assert "don't quote its numbers" in prompt
-    assert "Don't write a disclaimer" in kwargs["system"]
+    assert "Don't write a disclaimer" in _system_text(kwargs)
 
 
 @pytest.mark.asyncio
@@ -304,7 +309,7 @@ async def test_carousel_backgrounds_are_panoramas_spread_across_the_slides():
     # The app sets each panorama's frame (never the model), and one seed ties them together.
     assert [(s.panels, s.aspect_ratio) for s in carousel.image_specs] == [(3, "21:9"), (2, "3:2")]
     assert len({s.seed for s in carousel.image_specs}) == 1
-    system = client.messages.create.await_args.kwargs["system"]
+    system = _system_text(client.messages.create.await_args.kwargs)
     assert "never on the doctor" in system and "No doctors, white coats" in system
 
 
@@ -396,8 +401,8 @@ async def test_content_ideas_carry_the_choices_and_the_refine_description():
     assert "Suggest 5 ideas for a Reassuring Carousel about 'Diabetes', aimed at Adults 40+" in prompt
     assert "content will be written in Hindi" in prompt and "written natively in Hindi" in prompt
     assert "In English" not in prompt and "later" not in prompt
-    assert '"Focus on festival sweets"' in prompt and "Every idea must follow it" in prompt
-    assert "- Old idea A\n- Old idea B" in prompt and "don't repeat them" in prompt
+    assert "<doctor_input>Focus on festival sweets</doctor_input>" in prompt and "Every idea must follow it" in prompt
+    assert "- <doctor_input>Old idea A</doctor_input>\n- <doctor_input>Old idea B</doctor_input>" in prompt and "don't repeat them" in prompt
     assert "never 'Did you know'" in prompt  # the hook rules
     assert [i.title for i in result] == [f"Idea {i}" for i in range(5)]  # exactly the count asked for
 
@@ -428,7 +433,7 @@ async def test_captions_hooks_and_scripts_ask_for_a_human_voice():
     prompt = kwargs["messages"][0]["content"][-1]["text"]
     assert "sounds like the doctor wrote it" in prompt and "first line is a hook" in prompt
     assert "never a stock line like 'Consult your doctor today!'" in prompt
-    system = kwargs["system"]
+    system = _system_text(kwargs)
     assert "Sounding human" in system and '"Did you know"' in system and "No em dashes" in system
 
     client = _fake_client(_tool_response("submit_content_package", _PACKAGE_INPUT))
@@ -620,13 +625,13 @@ async def test_every_prompt_spells_out_the_audience_and_tone():
     def prompt(client):
         return client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
 
-    assert "Audience - Caregivers: family members looking after a patient" in prompt(caption)
-    assert "Tone - Myth-busting: Open with a common belief" in prompt(caption)
+    assert "Audience - <doctor_input>Caregivers</doctor_input>: family members looking after a patient" in prompt(caption)
+    assert "Tone - <doctor_input>Myth-busting</doctor_input>: Open with a common belief" in prompt(caption)
     assert "for Caregivers, in a Myth-busting tone" in prompt(caption)
-    assert "Audience - Elderly patients: older adults" in prompt(script)
-    assert "Tone - Clinical and precise: Use exact, factual wording" in prompt(script)
-    assert "Audience - Young adults" in prompt(package) and "Tone - Conversational" in prompt(package)
-    assert "must read clearly differently" in package.messages.create.await_args.kwargs["system"]
+    assert "Audience - <doctor_input>Elderly patients</doctor_input>: older adults" in prompt(script)
+    assert "Tone - <doctor_input>Clinical and precise</doctor_input>: Use exact, factual wording" in prompt(script)
+    assert "Audience - <doctor_input>Young adults</doctor_input>" in prompt(package) and "Tone - <doctor_input>Conversational</doctor_input>" in prompt(package)
+    assert "must read clearly differently" in _system_text(package.messages.create.await_args.kwargs)
 
 
 @pytest.mark.asyncio
@@ -636,8 +641,8 @@ async def test_an_audience_or_tone_the_apps_dont_list_still_steers_the_copy():
         "BP", "English", audience="New mothers", tone="Reassuring"
     )
     text = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
-    assert "Audience - New mothers: New mothers: write for exactly these readers" in text
-    assert "Tone - Reassuring: A Reassuring tone: let it shape" in text
+    assert "Audience - <doctor_input>New mothers</doctor_input>: <doctor_input>New mothers</doctor_input>: write for exactly these readers" in text
+    assert "Tone - <doctor_input>Reassuring</doctor_input>: A <doctor_input>Reassuring</doctor_input> tone: let it shape" in text
 
 
 @pytest.mark.asyncio
@@ -788,7 +793,7 @@ async def test_caption_works_the_doctors_keywords_in_and_keeps_them_english():
 
     await provider.generate_caption("Blood pressure basics", "English", keywords=["Cardiologist in Pune", "Heart clinic Baner"])
     prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
-    assert '"Cardiologist in Pune"; "Heart clinic Baner"' in prompt
+    assert "<doctor_input>Cardiologist in Pune</doctor_input>; <doctor_input>Heart clinic Baner</doctor_input>" in prompt
     assert "reads naturally" in prompt and "never a list of keywords" in prompt
     assert "don't translate" not in prompt  # an English caption needs no such note
 
@@ -803,3 +808,34 @@ async def test_caption_without_keywords_has_no_keyword_note():
     provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
     await provider.generate_caption("Blood pressure basics", "English")
     assert "searching for these phrases" not in client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_system_prompt_is_cached_for_an_hour_and_unchanged():
+    from app.services.providers.content_generation.anthropic_provider import _SYSTEM_PROMPT
+
+    client = _fake_client(_tool_response("submit_ideas", {"ideas": [{"topic": f"Topic {i}", "label": "Heart"} for i in range(3)]}))
+    provider = AnthropicContentProvider(api_key="test", client=client)
+    await provider.generate_ideas("Cardiology", 3)
+
+    system = client.messages.create.await_args.kwargs["system"]
+    assert len(system) == 1
+    assert system[0]["text"] == _SYSTEM_PROMPT  # the same text as before, only cached
+    assert system[0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
+
+
+@pytest.mark.asyncio
+async def test_one_idea_at_a_time_asks_for_a_new_angle():
+    client = _fake_client(_tool_response("submit_ideas", {"ideas": [{"title": "Next", "hook": "h", "plan": "p"}]}))
+    provider = AnthropicContentProvider(api_key="sk-ant-test", client=client)
+
+    ideas = await provider.generate_content_ideas(
+        "Diabetes", "Carousel", "Adults 40+", "Reassuring", count=1, previous=["Sweet tea habits"]
+    )
+
+    prompt = client.messages.create.await_args.kwargs["messages"][0]["content"][-1]["text"]
+    assert len(ideas) == 1
+    assert "Suggest 1 idea for a Reassuring Carousel" in prompt
+    assert "different from every idea listed above" in prompt and "Sweet tea habits" in prompt
+    assert "Take this angle on the topic: a common belief that isn't quite right" in prompt  # idea 2's angle
+    assert "versions of one idea" not in prompt

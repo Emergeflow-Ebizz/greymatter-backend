@@ -2,6 +2,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from app.services.specialty_guidance import specialty_notes
+
 IMAGE_ASPECT_RATIO = "4:5"
 """A single image (post, image set) is 4:5 portrait: the web app shows slides, posts and
 image grids in 4:5 frames, and it is Instagram's tallest feed format."""
@@ -20,6 +22,9 @@ REEL_SECONDS = 60
 """A reel's longest run: one minute. Its beats are fitted to end here."""
 REEL_WORDS, REEL_MAX_WORDS = 130, 140
 """About this many spoken words fill a reel, and never more than the second number."""
+EXPANDED_REEL_SECONDS = 90
+"""How long "Expand on this idea" may grow a reel. Regenerating writes a fresh one of
+REEL_SECONDS again."""
 
 DEFAULT_VIDEO_SECONDS = 90
 MIN_VIDEO_SECONDS = 30
@@ -30,6 +35,26 @@ DEFAULT_CAROUSEL_SLIDES = 4
 MIN_CAROUSEL_SLIDES = 2
 MAX_CAROUSEL_SLIDES = 10
 _WORDS_PER_SECOND = 2.2  # about 130 spoken words a minute, the pace of a doctor explaining
+
+
+def spoken_words(beats: list[dict[str, Any]]) -> int:
+    """The words a script's beats say out loud."""
+    return sum(len(str(b.get("text") or "").split()) for b in beats)
+
+
+def script_seconds(beats: list[dict[str, Any]]) -> int | None:
+    """When the last beat ends ("45-60s" -> 60), or None when it can't be read."""
+    match = _TIME_RANGE.match(str(beats[-1].get("t", ""))) if beats else None
+    return round(float(match.group(2))) if match else None
+
+
+def seconds_for_words(words: int) -> int:
+    """How long that many words take to say, at a doctor's explaining pace."""
+    return round(words / _WORDS_PER_SECOND)
+
+
+def words_for_seconds(seconds: int) -> int:
+    return int(seconds * _WORDS_PER_SECOND)
 
 
 def video_beat_labels(seconds: int) -> list[str]:
@@ -189,6 +214,9 @@ def doctor_brief(
         lines.append(f"Clinic area: {place}")
     if patient_mix and patient_mix.strip():
         lines.append(f"Patients they mostly see: {patient_mix.strip()}")
+    notes = specialty_notes(specialization)
+    if notes:
+        lines.append(f"Writing for this specialty: {notes}")
     return "\n".join(lines)
 
 
@@ -237,6 +265,12 @@ class NewsArticle:
     source: str
     url: str
     published_at: str
+
+    def __post_init__(self) -> None:
+        # The link is shown to doctors and printed in captions: only a plain https URL is kept.
+        url = (self.url or "").strip()
+        if not url.startswith("https://") or len(url) > 2048 or any(c.isspace() for c in url):
+            object.__setattr__(self, "url", "")
 
 
 @dataclass(frozen=True)

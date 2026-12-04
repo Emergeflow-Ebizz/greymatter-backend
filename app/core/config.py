@@ -1,3 +1,4 @@
+import secrets
 from functools import lru_cache
 
 from pydantic import model_validator
@@ -6,6 +7,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from app.core.db_url import build_rds_database_url, to_asyncpg_url
 
 _LOCAL_DEFAULT_DATABASE_URL = "postgresql+asyncpg://medscribe:medscribe@localhost:5432/medscribe"
+
+_DEVELOPMENT_ENVIRONMENTS = {"development", "dev", "local", "test"}
+_ALLOWED_JWT_ALGORITHMS = {"HS256", "HS384", "HS512"}
+# Placeholders that have appeared in this repo's examples; never accepted outside development.
+_KNOWN_PLACEHOLDERS = {"change-me-in-production", "changeme", "secret", "your-secret-key"}
+
+
+def _weak_secret(value: str | None) -> bool:
+    return not value or len(value) < 32 or value.strip().lower() in _KNOWN_PLACEHOLDERS
 
 
 class Settings(BaseSettings):
@@ -37,12 +47,36 @@ class Settings(BaseSettings):
     """RDS IAM authentication is the only supported mode - there is no RDS_PASSWORD field.
     A fresh 15-minute auth token is generated per connection (see app/core/rds_iam.py)."""
 
-    jwt_secret_key: str = "change-me-in-production"
+    jwt_secret_key: str = ""
+    """Required outside development (at least 32 characters). Left blank in development, a
+    random key is made per process, so tokens stop working when the API restarts."""
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 30
 
     cors_origins: list[str] = ["*"]
+    """Exact web origins outside development, e.g. ["https://app.docore.in"]; "*" is refused there."""
+
+    enable_api_docs: bool | None = None
+    """/docs, /redoc and /openapi.json. Unset: on in development, off everywhere else."""
+
+    # The web app's refresh token lives in an HttpOnly cookie, never in JavaScript.
+    refresh_cookie_name: str = "docore_refresh"
+    refresh_cookie_secure: bool = True
+    refresh_cookie_samesite: str = "strict"
+    """strict when the web app reaches the API on its own origin (the /api rewrite in the web
+    app's vercel.json); "none" only if the web app calls the API on another site."""
+
+    # Rate limits and the daily AI allowance. Redis keeps the counts shared across server
+    # instances; "memory" is for development and tests only (refused in production).
+    rate_limit_backend: str = "memory"
+    """memory | redis"""
+    rate_limit_enabled: bool = True
+    ai_daily_generation_limit: int = 60
+    """AI calls (ideas, refinements, strategies, generations, regenerations) a doctor can make
+    per day, beta or not. Charged credits come on top of this."""
+    ai_concurrent_generations: int = 2
+    """AI calls one doctor can have running at once."""
 
     # Where doctors open the web app. Shown to mobile users when they try a web-only
     # feature (the Content Studio), so the message can tell them where to sign in.
@@ -52,6 +86,21 @@ class Settings(BaseSettings):
     # doctor, no credit or image limit applies (use is still recorded), and upgrading is
     # refused. Both apps show "Plans & billing" as disabled. BETA_MODE=false turns plans on.
     beta_mode: bool = True
+
+    # Features the web app no longer offers. They are switched off here, not removed: projects
+    # made with them keep working, and changing the value turns a feature back on.
+    disabled_content_types: list[str] = ["Video script", "Images", "Single Post"]
+    """Content types a new project, its ideas, a create-page draft or the default format can't
+    use. As JSON in .env, e.g. DISABLED_CONTENT_TYPES=[] to offer every type again."""
+    all_content_type_enabled: bool = False
+    """"All" as the content choice of a new project. The web create page has no "All" (types
+    are picked together instead), and "All" would also make the disabled types. A default
+    format of "All" can still be saved: the web Settings still offers it."""
+    regenerate_all_enabled: bool = False
+    """POST /projects/{id}/regenerate, the project page's old "Regenerate all" button."""
+    single_export_destination: bool = True
+    """Export goes to one destination at a time (Instagram, Facebook or this device), as the
+    web project page sends it."""
 
     # Provider selection - swap to a real adapter by changing the value and
     # filling in the matching credentials below (see README "Plugging in real providers").
@@ -113,6 +162,54 @@ class Settings(BaseSettings):
     the standard S3 virtual-hosted URL when unset."""
 
     redis_url: str = "redis://localhost:6379/0"
+
+    @property
+    def is_development(self) -> bool:
+        return self.environment.strip().lower() in _DEVELOPMENT_ENVIRONMENTS
+
+    @property
+    def api_docs_enabled(self) -> bool:
+        return self.is_development if self.enable_api_docs is None else self.enable_api_docs
+
+    @model_validator(mode="after")
+    def _check_security_settings(self) -> "Settings":
+        """Outside development the API refuses to start on settings that are only safe on a
+        developer's machine. The message names every problem at once, never a secret value."""
+        if self.jwt_algorithm not in _ALLOWED_JWT_ALGORITHMS:
+            raise ValueError(f"JWT_ALGORITHM must be one of {', '.join(sorted(_ALLOWED_JWT_ALGORITHMS))}")
+        if self.is_development:
+            if not self.jwt_secret_key:
+                self.jwt_secret_key = secrets.token_urlsafe(48)
+            return self
+
+        problems = []
+        if _weak_secret(self.jwt_secret_key):
+            problems.append("JWT_SECRET_KEY must be set to a random value of at least 32 characters")
+        if _weak_secret(self.otp_secret_key):
+            problems.append("OTP_SECRET_KEY must be set to a random value of at least 32 characters")
+        elif self.otp_secret_key == self.jwt_secret_key:
+            problems.append("OTP_SECRET_KEY must differ from JWT_SECRET_KEY")
+        if self.payment_provider == "mock":
+            problems.append('PAYMENT_PROVIDER=mock approves every upgrade; use "none" until a real provider is added')
+        if self.email_provider == "mock":
+            problems.append("EMAIL_PROVIDER=mock logs sign-in codes instead of sending them; use smtp")
+        if self.storage_provider != "s3":
+            problems.append("STORAGE_PROVIDER must be s3 (local files are public and lost between instances)")
+        if not self.cors_origins or any(o.strip() in ("*", "") for o in self.cors_origins):
+            problems.append("CORS_ORIGINS must list the exact web app origins, not *")
+        if self.api_docs_enabled:
+            problems.append("ENABLE_API_DOCS must be off in production")
+        if self.rate_limit_backend != "redis" or not self.redis_url:
+            problems.append("RATE_LIMIT_BACKEND=redis and REDIS_URL are required (limits must be shared across instances)")
+        if not self.rate_limit_enabled:
+            problems.append("RATE_LIMIT_ENABLED must stay on in production")
+        if not self.refresh_cookie_secure:
+            problems.append("REFRESH_COOKIE_SECURE must stay on in production")
+        if self.refresh_cookie_samesite not in ("strict", "lax", "none"):
+            problems.append("REFRESH_COOKIE_SAMESITE must be strict, lax or none")
+        if problems:
+            raise ValueError(f"Unsafe settings for ENVIRONMENT={self.environment!r}: " + "; ".join(problems))
+        return self
 
     @model_validator(mode="after")
     def _resolve_database_url(self) -> "Settings":

@@ -1,5 +1,6 @@
 import logging
 import os
+from contextlib import asynccontextmanager
 
 import anthropic
 import httpx
@@ -11,7 +12,9 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 from app.api.v1.router import api_router
 from app.core.config import settings
-from app.core.exceptions import PlanUpgradeRequiredError, QuotaExceededError, WebOnlyFeatureError
+from app.core.exceptions import PlanUpgradeRequiredError, QuotaExceededError, ReauthRequiredError, WebOnlyFeatureError
+from app.core.http_security import BodySizeLimitMiddleware, BodyTooLargeError, SecurityHeadersMiddleware, install_log_redaction
+from app.core.rate_limit import RateLimitedError
 from app.services.providers.content_generation.anthropic_provider import AnthropicGenerationError
 from app.services.providers.image_generation.base import ImageGenerationError
 from app.services.providers.news.base import NewsProviderError
@@ -20,7 +23,26 @@ from app.services.two_factor import TwoFactorError
 
 logger = logging.getLogger("app")
 
-app = FastAPI(title=settings.app_name)
+install_log_redaction()
+
+# API docs list every route, including ones the apps no longer use: development only.
+_docs = settings.api_docs_enabled
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    # uvicorn sets up its log handlers after this module is imported.
+    install_log_redaction()
+    yield
+
+
+app = FastAPI(
+    title=settings.app_name,
+    docs_url="/docs" if _docs else None,
+    redoc_url="/redoc" if _docs else None,
+    openapi_url="/openapi.json" if _docs else None,
+    lifespan=_lifespan,
+)
 
 _UNEXPECTED = "Something went wrong on our side, so that didn't finish. Nothing was saved or charged. Please try again."
 
@@ -32,19 +54,26 @@ async def _catch_everything(request: Request, call_next):
     # committed, so nothing it did is kept.
     try:
         return await call_next(request)
+    except BodyTooLargeError:
+        raise  # answered as 413 by BodySizeLimitMiddleware
     except Exception:
         logger.exception("Unhandled error on %s %s", request.method, request.url.path)
         return JSONResponse(status_code=500, content={"detail": _UNEXPECTED, "code": "server_error"})
 
 
 app.add_middleware(BaseHTTPMiddleware, dispatch=_catch_everything)
+# Inside CORS, so a 413 still carries CORS headers the browser can read.
+app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
+    # Credentials carry the web app's refresh cookie. "*" is refused outside development
+    # (app/core/config.py), so in production they only go to the listed origins.
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Client-Platform", "X-CSRF-Protection"],
 )
+app.add_middleware(SecurityHeadersMiddleware, hsts=not settings.is_development)
 
 if settings.storage_provider == "local":
     # Serves whatever LocalStorageProvider writes (photos, logos, generated images) back
@@ -67,6 +96,20 @@ async def quota_exceeded_handler(request: Request, exc: QuotaExceededError) -> J
 @app.exception_handler(PlanUpgradeRequiredError)
 async def plan_upgrade_handler(request: Request, exc: PlanUpgradeRequiredError) -> JSONResponse:
     return JSONResponse(status_code=403, content={"detail": exc.message, "required_tier": exc.required_tier})
+
+
+@app.exception_handler(ReauthRequiredError)
+async def reauth_required_handler(request: Request, exc: ReauthRequiredError) -> JSONResponse:
+    return JSONResponse(status_code=403, content={"detail": exc.message, "code": "reauth_required"})
+
+
+@app.exception_handler(RateLimitedError)
+async def rate_limited_handler(request: Request, exc: RateLimitedError) -> JSONResponse:
+    return JSONResponse(
+        status_code=429,
+        content={"detail": exc.message, "code": "rate_limited", "retry_after": exc.retry_after},
+        headers={"Retry-After": str(exc.retry_after)},
+    )
 
 
 @app.exception_handler(TwoFactorError)
@@ -105,7 +148,12 @@ async def image_generation_handler(request: Request, exc: ImageGenerationError) 
 @app.exception_handler(anthropic.APIError)
 async def content_generation_handler(request: Request, exc: Exception) -> JSONResponse:
     logger.warning("Content generation failed on %s: %s: %s", request.url.path, type(exc).__name__, exc)
-    busy = isinstance(exc, (anthropic.APITimeoutError, anthropic.APIConnectionError, anthropic.RateLimitError, anthropic.InternalServerError))
+    # Overloaded (529), unavailable (503) and deadline (504) are Anthropic being busy too, not
+    # a fault in the request: the SDK has already retried them, so the doctor is told to wait.
+    busy = isinstance(exc, (
+        anthropic.APITimeoutError, anthropic.APIConnectionError, anthropic.RateLimitError, anthropic.InternalServerError,
+        anthropic.OverloadedError, anthropic.ServiceUnavailableError, anthropic.DeadlineExceededError,
+    ))
     detail = (
         "The writing service is busy right now, so the content couldn't be written. Nothing was saved or charged. "
         "Please try again in a minute."

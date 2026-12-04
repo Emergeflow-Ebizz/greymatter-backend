@@ -236,3 +236,86 @@ def approval_request_email(name: str, projects: list[str], url: str, days: int, 
             f"The link works for {days} days. Please don't forward it: anyone with it can review this content.",
         ],
     )
+
+
+def _button(url: str, label: str) -> str:
+    return f"""<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin:24px 0 0;">
+          <tr><td align="center">
+            <a href="{escape(url)}" style="display:inline-block;background:{_ACCENT};color:#FFFFFF;text-decoration:none;border-radius:12px;padding:15px 34px;font:700 16px/1 {_BODY_FONT};">{escape(label)}</a>
+          </td></tr>
+        </table>"""
+
+
+def account_exists_email(name: str, sign_in_url: str, reset_url: str) -> Email:
+    """Sign-up with an address that already has an account. The sign-up form answers the
+    same either way, so only the address's owner learns the account exists."""
+    return _email(
+        subject=f"You already have a {PRODUCT_NAME} account",
+        preheader=f"Someone tried to sign up for {PRODUCT_NAME} with this email.",
+        eyebrow="Account already exists",
+        heading=f"You already have a {PRODUCT_NAME} account",
+        name=name,
+        intro="Someone, hopefully you, tried to create a new account with this email. Sign in instead, or reset your password if you've forgotten it.",
+        body=_button(sign_in_url, "Sign in"),
+        safety=f"Forgot your password? Reset it here: {reset_url}",
+        footer="If this wasn't you, you can ignore this email. Your account hasn't changed.",
+        text_lines=[
+            f"Someone tried to create a {PRODUCT_NAME} account with this email, which already has one.",
+            f"Sign in: {sign_in_url}",
+            f"Reset your password: {reset_url}",
+            "If this wasn't you, you can ignore this email.",
+        ],
+    )
+
+
+def password_reset_email(name: str, url: str, minutes: int) -> Email:
+    """A link to choose a new password. Single use: it stops working once the password changes."""
+    return _email(
+        subject=f"Reset your {PRODUCT_NAME} password",
+        preheader=f"Choose a new {PRODUCT_NAME} password. The link works for {minutes} minutes.",
+        eyebrow="Password reset",
+        heading="Choose a new password",
+        name=name,
+        intro=f"Use the button to choose a new password. The link works for {minutes} minutes and only once.",
+        body=_button(url, "Reset password"),
+        safety="Didn't ask for this? You can ignore this email; your password stays the same.",
+        footer="Resetting your password signs you out on every device.",
+        text_lines=[
+            f"Choose a new {PRODUCT_NAME} password: {url}",
+            f"The link works for {minutes} minutes and only once.",
+            "If you didn't ask for this, ignore this email.",
+        ],
+    )
+
+
+def password_changed_email(name: str) -> Email:
+    """Sent after a password change or reset, so a change the owner didn't make is noticed."""
+    return _email(
+        subject=f"Your {PRODUCT_NAME} password was changed",
+        preheader=f"Your {PRODUCT_NAME} password was just changed.",
+        eyebrow="Security notice",
+        heading="Your password was changed",
+        name=name,
+        intro="Your password was just changed, and other devices were signed out.",
+        body="",
+        safety="If you didn't do this, reset your password now and contact support.",
+        footer="We send this for every password change.",
+        text_lines=["Your password was just changed, and other devices were signed out.",
+                    "If you didn't do this, reset your password now."],
+    )
+
+
+def two_factor_off_email(name: str) -> Email:
+    return _email(
+        subject=f"Two-factor sign-in was turned off on {PRODUCT_NAME}",
+        preheader="Two-factor sign-in was turned off for your account.",
+        eyebrow="Security notice",
+        heading="Two-factor sign-in is off",
+        name=name,
+        intro="Two-factor sign-in was just turned off. Signing in now needs only your password.",
+        body="",
+        safety="If you didn't do this, change your password and turn two-factor sign-in back on.",
+        footer="We send this whenever a security setting changes.",
+        text_lines=["Two-factor sign-in was just turned off for your account.",
+                    "If you didn't do this, change your password and turn it back on."],
+    )

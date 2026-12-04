@@ -248,3 +248,27 @@ async def test_the_saved_language_can_be_set_and_needs_pro_for_others(client: As
     await _set_tier(db_session, body["doctor"]["id"], PlanTier.PRO)
     saved = await client.patch("/api/v1/settings", json={"default_language": "hindi"}, headers=headers)
     assert saved.status_code == 200 and saved.json()["default_language"] == "Hindi"
+
+
+@pytest.mark.asyncio
+async def test_the_web_app_gets_one_idea_at_a_time_with_the_earlier_ones_named(client: AsyncClient, db_session: AsyncSession):
+    _, headers = await _doctor(client, db_session, "one-at-a-time@example.com")
+    recorder = _IdeaRecorder()
+
+    with _use(recorder):
+        first = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "count": 1}, headers=headers)
+        shown = [i["title"] for i in first.json()["ideas"]]
+        second = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "count": 1, "previous": shown}, headers=headers)
+
+    assert first.status_code == 200 and second.status_code == 200, second.text
+    assert len(first.json()["ideas"]) == 1 and len(second.json()["ideas"]) == 1
+    assert [c[2]["count"] for c in recorder.calls] == [1, 1]
+    assert recorder.calls[1][2]["previous"] == shown  # the next idea knows what was already shown
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("count", [0, 6])
+async def test_idea_count_stays_between_one_and_five(client: AsyncClient, db_session: AsyncSession, count: int):
+    _, headers = await _doctor(client, db_session, f"count-{count}@example.com")
+    response = await client.post("/api/v1/projects/ideas", json={**_CHOICES, "count": count}, headers=headers)
+    assert response.status_code == 422

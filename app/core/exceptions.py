@@ -20,3 +20,11 @@ class WebOnlyFeatureError(Exception):
     def __init__(self, message: str, web_url: str):
         self.message = message
         self.web_url = web_url
+
+
+class ReauthRequiredError(Exception):
+    """A security change that needs the current password, which was missing or wrong.
+    Answered 403 {"detail": message, "code": "reauth_required"}."""
+
+    def __init__(self, message: str = "Your current password isn't right."):
+        self.message = message

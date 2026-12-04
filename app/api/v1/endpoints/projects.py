@@ -1,15 +1,20 @@
+import hashlib
+import json
 import logging
 
 from fastapi import APIRouter, File, HTTPException, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
 from app.core.deps import CurrentDoctor, DbSession
+from app.core.features import content_type_offered
 from app.core.exceptions import PlanUpgradeRequiredError, QuotaExceededError
 from app.models.enums import (
     AssetKey,
     AssetStatus,
     ContentType,
+    ExportDestination,
     Language,
     PlanTier,
     ProjectStatus,
@@ -22,7 +27,6 @@ from app.models.template import Template
 from app.models.weekly_plan import WeeklyPlan, WeeklyPlanDay
 from app.schemas.project import (
     AssetContentUpdate,
-    IDEA_COUNT,
     CarouselBackgroundRequest,
     ContentIdeaOut,
     ExportRequest,
@@ -40,10 +44,20 @@ from app.schemas.project import (
 from app.services.approvals import reopen_review, void_pending
 from app.services.caption_keywords import is_stock_disclaimer, keywords_line, location_keywords
 from app.services.content_language import remember_language
-from app.services.image_uploads import delete_stored_image, store_uploaded_image
+from app.core.rate_limit import AI_GUARD
+from app.schemas.asset_content import validate_asset_content
+from app.services.image_uploads import delete_stored_image, safe_filename, store_uploaded_image
 from app.services.providers.common import (
     DEFAULT_CAROUSEL_SLIDES,
     DEFAULT_VIDEO_SECONDS,
+    EXPANDED_REEL_SECONDS,
+    MAX_VIDEO_SECONDS,
+    REEL_SECONDS,
+    fit_beat_times,
+    script_seconds,
+    seconds_for_words,
+    spoken_words,
+    words_for_seconds,
     ContentIdea,
     ReferenceImage,
     doctor_brief,
@@ -129,6 +143,8 @@ async def _check_choices(
         template = result.scalar_one_or_none()
         if template is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
+        if not template.active or not content_type_offered(template.category):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{template.name} is no longer offered.")
         if template.layout and not {ContentType.CAROUSEL, ContentType.ALL} & set(body.content_types):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -156,15 +172,17 @@ def _strategy_from_idea(idea: ContentIdeaOut) -> str:
     return f'{idea.title.strip()}\n\nHook: "{idea.hook.strip()}"\n\n{idea.plan.strip()}'
 
 
-@router.post("/ideas", response_model=ProjectIdeasOut)
+@router.post("/ideas", response_model=ProjectIdeasOut, dependencies=[AI_GUARD])
 async def suggest_project_ideas(body: ProjectIdeasRequest, doctor: CurrentDoctor, db: DbSession) -> ProjectIdeasOut:
-    """The create page's "Generate ideas": five different ideas (title, hook, plan) for the
-    chosen topic and options, before any project exists. With `details` (Refine) the ideas
-    follow the doctor's own description too. Free, like the strategy it replaces."""
+    """The create page's "Generate ideas": up to five different ideas (title, hook, plan) for
+    the chosen topic and options, before any project exists. The web app asks for one at a
+    time (`count=1`), passing the titles already shown so each new one takes another angle.
+    With `details` (Refine) the ideas follow the doctor's own description too. Free, like the
+    strategy it replaces."""
     day = await _check_choices(db, doctor, body)
     ideas = await get_content_generation_provider().generate_content_ideas(
         body.topic.strip(), content_types_label(body.content_types), body.audience, body.tone, language=body.language.value,
-        count=IDEA_COUNT, details=body.details, previous=body.previous,
+        count=body.count, details=body.details, previous=body.previous,
         background=generation_background(article=_day_background(day), doctor=_doctor_brief(doctor)),
     )
     await remember_language(db, doctor.id, body.language)  # the next create page starts on it
@@ -172,7 +190,7 @@ async def suggest_project_ideas(body: ProjectIdeasRequest, doctor: CurrentDoctor
     return ProjectIdeasOut(ideas=[ContentIdeaOut(title=i.title, hook=i.hook, plan=i.plan) for i in ideas])
 
 
-@router.post("/ideas/refine", response_model=IdeaRefinedOut)
+@router.post("/ideas/refine", response_model=IdeaRefinedOut, dependencies=[AI_GUARD])
 async def refine_project_idea(body: IdeaRefineRequest, doctor: CurrentDoctor, db: DbSession) -> IdeaRefinedOut:
     """Refine on one idea: that idea rewritten to follow the doctor's description, keeping
     the choices on the page. The other ideas stay as they are. One small call; free, like
@@ -246,7 +264,7 @@ async def _slide_count(db: DbSession, body: ProjectCreate) -> int | None:
     return body.slide_count or DEFAULT_CAROUSEL_SLIDES
 
 
-@router.post("", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
+@router.post("", response_model=ProjectOut, status_code=status.HTTP_201_CREATED, dependencies=[AI_GUARD])
 async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
     """Makes the project. With `draft_id`, the draft saved from the create page becomes it."""
     draft = await _get_owned_draft(db, doctor.id, body.draft_id) if body.draft_id is not None else None
@@ -271,7 +289,7 @@ async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSessi
         video_seconds=body.video_seconds if AssetKey.SCRIPT in assets_for_types(body.content_types) else None,
         slide_count=await _slide_count(db, body),
         template_id=body.template_id,
-        weekly_plan_day_id=body.weekly_plan_day_id,
+        weekly_plan_day_id=day.id if day is not None else None,  # only a day of this doctor's plan
         strategy_text=strategy_text,
     )
     if draft is None:
@@ -294,7 +312,12 @@ async def create_project(body: ProjectCreate, doctor: CurrentDoctor, db: DbSessi
 
 @router.get("", response_model=list[ProjectListOut])
 async def list_projects(doctor: CurrentDoctor, db: DbSession, status_filter: ProjectStatus | None = None) -> list[ProjectListOut]:
-    query = select(ContentProject).where(ContentProject.doctor_id == doctor.id).order_by(ContentProject.updated_at.desc())
+    query = (
+        select(ContentProject)
+        .options(selectinload(ContentProject.assets))
+        .where(ContentProject.doctor_id == doctor.id)
+        .order_by(ContentProject.updated_at.desc())
+    )
     if status_filter is not None:
         query = query.where(ContentProject.status == status_filter)
     result = await db.execute(query)
@@ -329,7 +352,7 @@ async def update_project(project_id: int, body: ProjectUpdate, doctor: CurrentDo
     return await _project_out(db, doctor.id, project.id)
 
 
-@router.post("/{project_id}/strategy/approve", response_model=ProjectOut)
+@router.post("/{project_id}/strategy/approve", response_model=ProjectOut, dependencies=[AI_GUARD])
 async def approve_strategy(project_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
     """Approves the strategy and generates every asset. The charge, the approval and the
     content are one transaction: if generation fails, nothing is saved or charged and the
@@ -361,14 +384,21 @@ async def approve_strategy(project_id: int, doctor: CurrentDoctor, db: DbSession
     stale = await _generate_all_assets(db, project)
     project.status = ProjectStatus.IN_REVIEW
     await db.commit()
-    await _delete_stored(stale)
+    await _delete_stored(stale, doctor.id)
     return await _project_out(db, doctor.id, project.id)
 
 
-@router.post("/{project_id}/regenerate", response_model=ProjectOut)
+@router.post("/{project_id}/regenerate", response_model=ProjectOut, dependencies=[AI_GUARD])
 async def regenerate_all_assets(project_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
     """Regenerates every asset of the project in one go (the project page's "All" tab),
-    with the same single content-model call as the first generation. Reopens the review."""
+    with the same single content-model call as the first generation. Reopens the review.
+    Switched off while settings.regenerate_all_enabled is false: the web app regenerates one
+    asset at a time."""
+    if not settings.regenerate_all_enabled:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail="Regenerate all is no longer offered. Regenerate each asset on its own instead.",
+        )
     project = await _get_owned_project(db, doctor.id, project_id)
     if not project.strategy_approved or not project.assets:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approve the strategy to generate content first.")
@@ -385,13 +415,13 @@ async def regenerate_all_assets(project_id: int, doctor: CurrentDoctor, db: DbSe
     project.status = ProjectStatus.IN_REVIEW
     project.reviewed = False
     await db.commit()
-    await _delete_stored(stale)
+    await _delete_stored(stale, doctor.id)
     return await _project_out(db, doctor.id, project.id)
 
 
-async def _delete_stored(keys: list[str]) -> None:
+async def _delete_stored(keys: list[str], doctor_id: int) -> None:
     for key in keys:
-        await delete_stored_image(key)
+        await delete_stored_image(key, f"studio-backgrounds/{doctor_id}/")
 
 
 async def _generate_all_assets(db: DbSession, project: ContentProject) -> list[str]:
@@ -577,7 +607,7 @@ async def _fill_asset(
     asset.status = AssetStatus.READY
 
 
-@router.post("/{project_id}/assets/{asset_key}/regenerate", response_model=ProjectOut)
+@router.post("/{project_id}/assets/{asset_key}/regenerate", response_model=ProjectOut, dependencies=[AI_GUARD])
 async def regenerate_asset(asset_key: AssetKey, project_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
     project = await _get_owned_project(db, doctor.id, project_id)
     result = await db.execute(
@@ -613,11 +643,59 @@ async def regenerate_asset(asset_key: AssetKey, project_id: int, doctor: Current
     await reopen_review(db, project)
 
     await db.commit()
-    await _delete_stored(stale)
+    await _delete_stored(stale, doctor.id)
     return await _project_out(db, doctor.id, project.id)
 
 
-@router.post("/{project_id}/carousel/background", response_model=ProjectOut)
+# "Expand on this idea" on a script: cheaper than a regenerate, since the script stays.
+_EXPAND_CREDITS = 2
+_EXPAND_LIMITS = {AssetKey.REEL: EXPANDED_REEL_SECONDS, AssetKey.SCRIPT: MAX_VIDEO_SECONDS}
+
+
+@router.post("/{project_id}/assets/{asset_key}/expand", response_model=ProjectOut, dependencies=[AI_GUARD])
+async def expand_asset(asset_key: AssetKey, project_id: int, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    """The reel's "Expand on this idea", next to Regenerate: the same script with every line
+    kept and a few sentences added that go deeper. The reel may grow past REEL_SECONDS up to
+    EXPANDED_REEL_SECONDS (a video script up to MAX_VIDEO_SECONDS), its time ranges
+    stretched to the new length. Reopens the review, like a regenerate."""
+    limit = _EXPAND_LIMITS.get(asset_key)
+    if limit is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only a reel or video script can be expanded.")
+    project = await _get_owned_project(db, doctor.id, project_id)
+    asset = next((a for a in project.assets if a.key == asset_key), None)
+    beats = ((asset.content if asset else None) or {}).get("beats") or []
+    if asset is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found on this project")
+    if asset.status != AssetStatus.READY or not beats:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Generate the script first.")
+    now = max(script_seconds(beats) or 0, seconds_for_words(spoken_words(beats)))
+    name = "reel" if asset_key == AssetKey.REEL else "video script"
+    if now >= limit - 5:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"This {name} already runs about {limit} seconds, as long as it can. Regenerate it for a fresh one.",
+        )
+
+    try:
+        await spend(db, doctor, SpendAction.ASSET_REGENERATION, credits=_EXPAND_CREDITS, reference=f"asset:{asset.id}:expand")
+    except (QuotaExceededError, PlanUpgradeRequiredError) as exc:
+        raise HTTPException(status_code=status.HTTP_402_PAYMENT_REQUIRED, detail=exc.message) from exc
+
+    expanded = await get_content_generation_provider().expand_script(
+        project.topic, beats, project.tone, language=project.language.value,
+        background=await _project_background(db, project), audience=project.audience,
+        max_words=words_for_seconds(limit),
+    )
+    floor = REEL_SECONDS if asset_key == AssetKey.REEL else (script_seconds(beats) or DEFAULT_VIDEO_SECONDS)
+    seconds = min(limit, max(floor, now, seconds_for_words(spoken_words(expanded))))
+    asset.content = {**asset.content, "beats": fit_beat_times(expanded, seconds)}
+
+    await reopen_review(db, project)
+    await db.commit()
+    return await _project_out(db, doctor.id, project.id)
+
+
+@router.post("/{project_id}/carousel/background", response_model=ProjectOut, dependencies=[AI_GUARD])
 async def set_carousel_background(
     project_id: int, body: CarouselBackgroundRequest, doctor: CurrentDoctor, db: DbSession
 ) -> ProjectOut:
@@ -672,7 +750,7 @@ async def set_carousel_background(
     stale = prune_generated_backgrounds(project)
     await reopen_review(db, project)
     await db.commit()
-    await _delete_stored(stale)
+    await _delete_stored(stale, doctor.id)
     return await _project_out(db, doctor.id, project.id)
 
 
@@ -692,12 +770,13 @@ async def update_asset_content(
     if asset is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Asset not found on this project")
 
-    if asset_key == AssetKey.CAROUSEL and isinstance(body.content.get("slides"), list):
+    content = validate_asset_content(asset_key, body.content, asset.content)
+    if asset_key == AssetKey.CAROUSEL and isinstance(content.get("slides"), list):
         # The saved pictures are the server's to keep: whatever the client sent is ignored.
-        rest = {k: v for k, v in body.content.items() if k != "saved_backgrounds"}
-        asset.content = {**rest, **carousel_content(asset.content, body.content["slides"])}
+        rest = {k: v for k, v in content.items() if k != "saved_backgrounds"}
+        asset.content = {**rest, **carousel_content(asset.content, content["slides"])}
     else:
-        asset.content = body.content
+        asset.content = content
 
     await reopen_review(db, project)
 
@@ -737,7 +816,7 @@ async def upload_reference_image(
             storage_key=stored.key,
             content_type=stored.content_type,
             size_bytes=stored.size_bytes,
-            original_filename=file.filename,
+            original_filename=safe_filename(file.filename),
         )
     )
     await db.commit()
@@ -755,22 +834,49 @@ async def delete_reference_image(project_id: int, image_id: int, doctor: Current
     storage_key = image.storage_key
     project.reference_images.remove(image)
     await db.commit()
-    await delete_stored_image(storage_key)
+    await delete_stored_image(storage_key, f"reference-images/{doctor.id}/")
     return await _project_out(db, doctor.id, project.id)
+
+
+# Statuses in which content waits for the doctor's approval.
+_APPROVABLE = (ProjectStatus.IN_REVIEW, ProjectStatus.AWAITING_APPROVAL)
+
+# What goes to Instagram or Facebook: finished pictures with their caption. A reel or video
+# script is something to film, so it is only ever saved to the device.
+_POSTABLE_ASSETS = {AssetKey.CAROUSEL, AssetKey.POST, AssetKey.IMAGES}
+_SOCIAL_ASSETS = _POSTABLE_ASSETS | {AssetKey.CAPTION}
 
 
 @router.post("/{project_id}/review", response_model=ProjectOut)
 async def mark_reviewed(project_id: int, body: MarkReviewedRequest, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
+    """The review tick on the project page. It is there only while the content waits for
+    approval: approved content keeps its tick (an edit or regeneration reopens the review)."""
     project = await _get_owned_project(db, doctor.id, project_id)
+    if project.status not in _APPROVABLE or not project.assets:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only generated content waiting for approval can be marked as reviewed.",
+        )
     project.reviewed = body.reviewed
     await db.commit()
     return await _project_out(db, doctor.id, project.id)
+
+
+async def lock_project(db: DbSession, project: ContentProject) -> None:
+    """Locks the project's row until the transaction ends and re-reads its state, so two
+    approvals at the same moment (two tabs, the app and the email) run one after the other:
+    the second sees it already approved instead of charging again."""
+    await db.execute(select(ContentProject.id).where(ContentProject.id == project.id).with_for_update())
+    await db.refresh(project, ["status", "reviewed"])
 
 
 async def approve_project(db: DbSession, doctor: Doctor, project: ContentProject) -> None:
     """The approval itself, in the app or from the doctor's approval email: needs a confirmed
     review and every asset ready, and costs APPROVAL_CREDITS. Approving in the app (also from
     Awaiting Approval) withdraws any email still asking for it. The caller commits."""
+    await lock_project(db, project)
+    if project.status not in _APPROVABLE or not project.assets:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Only content waiting for approval can be approved")
     if not project.reviewed:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Confirm review before approving")
     if any(a.status != AssetStatus.READY for a in project.assets):
@@ -783,6 +889,7 @@ async def approve_project(db: DbSession, doctor: Doctor, project: ContentProject
 
     await void_pending(db, [project.id])
     project.status = ProjectStatus.APPROVED
+    project.approval_comment = None  # an earlier change request is answered by this approval
 
 
 @router.post("/{project_id}/approve", response_model=ProjectOut)
@@ -798,15 +905,39 @@ async def approve_content(project_id: int, doctor: CurrentDoctor, db: DbSession)
 @router.post("/{project_id}/export", response_model=ProjectOut)
 async def export_project(project_id: int, body: ExportRequest, doctor: CurrentDoctor, db: DbSession) -> ProjectOut:
     project = await _get_owned_project(db, doctor.id, project_id)
+    await lock_project(db, project)  # two exports at once run one after the other
     if project.status not in (ProjectStatus.APPROVED, ProjectStatus.EXPORTED):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Approve content before exporting")
 
+    destinations = list(dict.fromkeys(body.destinations))
+    if settings.single_export_destination and len(destinations) > 1:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Export to one destination at a time.",
+        )
+    social = [d for d in destinations if d != ExportDestination.DEVICE]
+    if social and not any(a.key in _POSTABLE_ASSETS for a in project.assets):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="This content has no pictures to post. Save it to your device instead.",
+        )
+
     social_provider = get_social_publish_provider()
-    for destination in body.destinations:
-        if destination == "device":
-            continue
+    for destination in social:
         for asset in project.assets:
-            await social_provider.publish_asset(doctor.id, destination, {"id": asset.id, "content": asset.content})
+            if asset.key not in _SOCIAL_ASSETS:
+                continue
+            content = asset.content
+            if asset.key == AssetKey.CAPTION and content:
+                # Hashtags aren't shown or posted any more (the caption carries its keywords).
+                content = {k: v for k, v in content.items() if k != "hashtags"}
+            # The same asset, content and destination always carry the same key, so a real
+            # publisher can refuse a repeat (a retry after a partial failure, a double click).
+            key = hashlib.sha256(
+                json.dumps([asset.id, destination.value, content], sort_keys=True, default=str).encode()
+            ).hexdigest()
+            await social_provider.publish_asset(
+                doctor.id, destination.value, {"id": asset.id, "content": content, "idempotency_key": key}
+            )
 
     project.status = ProjectStatus.EXPORTED
     await db.commit()

@@ -58,11 +58,11 @@ class DoctorSettingsOut(BaseModel):
 
 class DoctorSettingsUpdate(BaseModel):
     preferred_languages: list[str] | None = None
-    default_language: str | None = None
-    default_content_type: str | None = None
-    default_tone: str | None = None
+    default_language: Annotated[str, Field(max_length=20)] | None = None
+    default_content_type: Annotated[str, Field(max_length=50)] | None = None
+    default_tone: Annotated[str, Field(max_length=50)] | None = None
     always_append_citations: bool | None = None
-    disclaimer_text: str | None = None
+    disclaimer_text: Annotated[str, Field(max_length=500)] | None = None
     brand_preferences: dict | None = None
     """Replaces the whole group. `brand_colors` and `brand_gradient`, when present, are
     validated as BrandColors."""

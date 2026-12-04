@@ -114,6 +114,22 @@ writes to `./data/storage` on disk, which is fine for dev but isn't durable. Fli
 `STORAGE_PROVIDER=s3` once the AWS S3 credentials below are filled in - `S3StorageProvider` is
 already implemented against `boto3`, nothing left to write.
 
+### Features the web app no longer offers
+
+They are switched off in `app/core/config.py` (and `.env`), not removed, so projects made with
+them keep loading, regenerating and exporting. `app/core/features.py` holds the checks.
+
+| Switch | Default | What it stops |
+|---|---|---|
+| `DISABLED_CONTENT_TYPES` | `["Video script", "Images", "Single Post"]` | New projects, ideas, drafts, the default format and templates of these types |
+| `ALL_CONTENT_TYPE_ENABLED` | `false` | "All" as a new project's choice (the web picks types together instead) |
+| `REGENERATE_ALL_ENABLED` | `false` | `POST /projects/{id}/regenerate` (answers 410) |
+| `SINGLE_EXPORT_DESTINATION` | `true` | Exporting to more than one destination in one request |
+
+Export also follows the web project page: Instagram and Facebook get only the pictures
+(carousel, post, images) and the caption without hashtags; a reel or video script is only ever
+saved to the device, and content with no pictures can't be posted.
+
 ## AWS setup
 
 Two independent pieces, each switched on purely by filling in `.env` - no code changes needed

@@ -112,6 +112,16 @@ class MockContentGenerationProvider(ContentGenerationProvider):
             "hashtags": ["#PatientEducation", "#HealthAwareness", "#AskYourDoctor"],
         }
 
+    async def expand_script(
+        self, topic: str, beats: list[dict[str, Any]], tone: str, language: str = "English", background: str = "",
+        audience: str = "Patients (general)", max_words: int = 200,
+    ) -> list[dict[str, Any]]:
+        out = [dict(b) for b in beats]
+        if out:
+            middle = out[len(out) // 2]
+            middle["text"] = f"{middle['text']} Here is a little more on {topic}, and why it matters day to day."
+        return out
+
     async def generate_video_script(
         self, topic: str, tone: str, language: str = "English", background: str = "", length: ScriptLength = "reel",
         audience: str = "Patients (general)", seconds: int = DEFAULT_VIDEO_SECONDS,

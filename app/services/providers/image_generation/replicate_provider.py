@@ -1,4 +1,5 @@
 import asyncio
+from urllib.parse import urlsplit
 import logging
 import random
 import time
@@ -70,6 +71,26 @@ def _reseeded(spec: ImageSpec) -> ImageSpec:
     from dataclasses import replace
 
     return replace(spec, seed=random.randint(1, 2**31 - 2))
+
+
+_MAX_DOWNLOAD_BYTES = 40 * 1024 * 1024
+_REPLICATE_API_HOSTS = {"api.replicate.com"}
+_REPLICATE_DELIVERY_SUFFIXES = (".replicate.delivery",)
+_REPLICATE_DELIVERY_HOSTS = {"replicate.delivery"}
+
+
+def _host(url: str) -> str | None:
+    parsed = urlsplit(url)
+    return parsed.hostname.lower() if parsed.scheme == "https" and parsed.hostname else None
+
+
+def _is_replicate_api(url: str) -> bool:
+    return _host(url) in _REPLICATE_API_HOSTS
+
+
+def _is_replicate_delivery(url: str) -> bool:
+    host = _host(url)
+    return bool(host) and (host in _REPLICATE_DELIVERY_HOSTS or host.endswith(_REPLICATE_DELIVERY_SUFFIXES))
 
 
 class ReplicateFluxImageProvider(ImageGenerationProvider):
@@ -179,6 +200,11 @@ class ReplicateFluxImageProvider(ImageGenerationProvider):
                 prediction = await self._with_retries("start", start)
 
             poll_url = (prediction.get("urls") or {}).get("get")
+            if poll_url and not _is_replicate_api(poll_url):
+                # The API token only ever goes to Replicate's own API host.
+                raise ImageGenerationError(
+                    "The image service answered unexpectedly. Nothing was saved or charged. Please try again."
+                )
             deadline = time.monotonic() + _POLL_TIMEOUT_SECONDS
             while prediction.get("status") not in ("succeeded", "failed", "canceled"):
                 if not poll_url or time.monotonic() >= deadline:
@@ -194,7 +220,21 @@ class ReplicateFluxImageProvider(ImageGenerationProvider):
         return prediction
 
     async def _download(self, url: str) -> bytes:
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            return response.content
+        """The finished picture, only from Replicate's delivery hosts, and never more than
+        _MAX_DOWNLOAD_BYTES (read as it streams, so a huge answer is cut off early)."""
+        if not _is_replicate_delivery(url):
+            raise ImageGenerationError(
+                "The image service answered unexpectedly. Nothing was saved or charged. Please try again."
+            )
+        async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
+            async with client.stream("GET", url) as response:
+                response.raise_for_status()
+                chunks, total = [], 0
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > _MAX_DOWNLOAD_BYTES:
+                        raise ImageGenerationError(
+                            "The image service sent a picture that was too large. Nothing was saved or charged."
+                        )
+                    chunks.append(chunk)
+        return b"".join(chunks)

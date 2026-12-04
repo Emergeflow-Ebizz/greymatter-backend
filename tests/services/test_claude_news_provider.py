@@ -55,6 +55,7 @@ async def test_keeps_only_articles_the_search_returned_and_uses_their_real_title
     assert search_tool["type"] == "web_search_20250305" and search_tool["max_uses"] == 5
     assert search_tool["user_location"] == {"type": "approximate", "country": "IN"}
     assert "Cardiology" in kwargs["messages"][0]["content"] and "web_search" in kwargs["system"]
+    assert kwargs["cache_control"] == {"type": "ephemeral"}  # later rounds read earlier ones from the cache
 
 
 @pytest.mark.asyncio

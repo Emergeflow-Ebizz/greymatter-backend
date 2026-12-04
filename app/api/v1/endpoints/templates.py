@@ -3,6 +3,7 @@ from sqlalchemy import select
 
 from app.core.config import settings
 from app.core.deps import CurrentDoctor, DbSession
+from app.core.features import content_type_offered
 from app.models.enums import PlanTier
 from app.models.template import Template
 from app.schemas.template import TemplateOut
@@ -29,4 +30,6 @@ async def list_templates(doctor: CurrentDoctor, db: DbSession) -> list[TemplateO
             layout=t.layout,
         )
         for t in result.scalars().all()
+        # Templates of a switched-off content type (app/core/features.py) aren't offered.
+        if content_type_offered(t.category)
     ]

@@ -122,6 +122,9 @@ class ClaudeNewsProvider(NewsProvider):
                 response = await self._client.messages.create(
                     model=self._model, max_tokens=8000, system=_SYSTEM_PROMPT, messages=messages, tools=tools,
                     tool_choice={"type": "auto", "disable_parallel_tool_use": True},
+                    # Automatic caching: each continuation round re-sends the earlier rounds
+                    # (search results included), and reads them from the cache instead.
+                    cache_control={"type": "ephemeral"},
                 )
             except anthropic.APIError as exc:
                 raise NewsProviderError(f"Couldn't search the news right now ({type(exc).__name__}). Try again shortly.") from exc

@@ -1,10 +1,10 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, StringConstraints, computed_field, field_validator, model_validator
 
 from app.core.client_platform import ClientPlatform
 from app.models.enums import Language, PlanTier
-from app.schemas.doctor import DoctorProfile
+from app.schemas.doctor import DoctorProfile, PublicDoctorProfile
 from app.schemas.project import ProjectOut
 from app.schemas.settings import DoctorSettingsOut, HexColor
 from app.services.caption_keywords import MAX_KEYWORD_LENGTH, MAX_KEYWORDS, is_english_keyword
@@ -196,10 +196,22 @@ class SlideElement(BaseModel):
 ElementKey = Annotated[str, StringConstraints(max_length=40, pattern=r"^[a-z0-9_-]+$")]
 
 
+def _https_only(value: str | None) -> str | None:
+    if value is None or value == "":
+        return None
+    if not value.startswith("https://") or len(value) > 2048 or any(c.isspace() for c in value):
+        raise ValueError("must be an https URL")
+    return value
+
+
+HttpsUrl = Annotated[str, AfterValidator(_https_only)]
+
+
 class StudioSlide(BaseModel):
     heading: str = Field(max_length=160)
     body: str = Field(default="", max_length=500)
-    image_url: str | None = None
+    image_url: HttpsUrl | None = None
+    """Kept for older drafts; only an https URL is accepted (never javascript:, data: or http:)."""
     layout: SlideLayout | None = None
     """Null = the template's default text position."""
     background_image: SlideBackgroundImage | None = None
@@ -306,8 +318,9 @@ class StudioWorkspaceOut(BaseModel):
     """Everything the web editor needs, in one call."""
 
     project: ProjectOut
-    doctor: DoctorProfile
-    """Name, credential, clinic, photo and logo URLs for the branded lockup."""
+    doctor: DoctorProfile | PublicDoctorProfile
+    """Name, credential, clinic, photo and logo URLs for the branded lockup. On the public
+    approval page, only the profile's public part (PublicDoctorProfile)."""
     settings: DoctorSettingsOut
     """Brand preferences (palette, typeface, watermark position), disclaimer and citations."""
     source_line: str | None = None

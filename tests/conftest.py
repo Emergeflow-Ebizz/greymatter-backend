@@ -44,12 +44,22 @@ def _mock_providers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "prepare_week_on_sign_in", False)
     # Plans are on, so the plan rules can be tested (test_beta_mode turns the beta back on).
     monkeypatch.setattr(settings, "beta_mode", False)
+    # Features the web app switched off stay on here, so the code that still serves older
+    # projects keeps its tests; test_switched_off_features.py turns them off again.
+    monkeypatch.setattr(settings, "disabled_content_types", [])
+    monkeypatch.setattr(settings, "all_content_type_enabled", True)
+    monkeypatch.setattr(settings, "regenerate_all_enabled", True)
     # Generated carousel backgrounds go to in-memory storage, never the dev ./data folder.
     # (Tests that look at stored objects use the fake_storage fixture, which overrides this.)
     from tests.api.helpers import FakeStorageProvider
 
     memory = FakeStorageProvider()
     monkeypatch.setattr("app.services.carousel_generation.get_storage_provider", lambda: memory)
+    # Rate limits and the AI allowance start from zero in every test (in-memory counts).
+    from app.core import rate_limit
+
+    monkeypatch.setattr(settings, "rate_limit_backend", "memory")
+    monkeypatch.setattr(rate_limit, "_backend", rate_limit.MemoryBackend())
 
 
 _LOCAL_DB_HOSTS = {"localhost", "127.0.0.1", "::1", "postgres"}  # "postgres": the docker-compose service

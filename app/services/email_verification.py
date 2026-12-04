@@ -10,7 +10,6 @@ to use them, 5 wrong guesses, resend after 60 seconds (3 times), at most 5 sign-
 email address per 15 minutes, and only hashes stored.
 """
 
-import hmac
 import secrets
 from datetime import timedelta
 
@@ -18,7 +17,8 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.doctor import SignupChallenge
-from app.services.email_templates import verification_email
+from app.core.config import settings
+from app.services.email_templates import account_exists_email, verification_email
 from app.services.providers.email.registry import get_email_provider
 from app.services.two_factor import (
     CHALLENGE_WINDOW,
@@ -32,15 +32,22 @@ from app.services.two_factor import (
     _new_code,
     _now,
     _seconds_left,
+    use_attempt,
 )
 
 CODE_TTL = timedelta(minutes=10)
 
 
-async def _send_code(email: str, name: str, code: str) -> None:
+async def _send_code(email: str, name: str, code: str, existing_account: bool = False) -> None:
+    """The sign-up code, or, when the address already has an account, a note saying so
+    instead (no code): the form's answer is the same either way, so it reveals nothing."""
     minutes = int(CODE_TTL.total_seconds() // 60)
     try:
-        message = verification_email(name, code, minutes)
+        if existing_account:
+            web = settings.web_app_url.rstrip("/")
+            message = account_exists_email(name, f"{web}/", f"{web}/forgot-password")
+        else:
+            message = verification_email(name, code, minutes)
         await get_email_provider().send(
             to=email, subject=message.subject, text=message.text, html=message.html, images=message.images,
         )
@@ -92,7 +99,7 @@ async def start_signup(
     db.add(challenge)
     await db.flush()
     try:
-        await _send_code(email, profile.get("name") or "there", code)
+        await _send_code(email, profile.get("name") or "there", code, bool(profile.get("existing_account")))
     except TwoFactorError:
         await db.rollback()
         raise
@@ -122,11 +129,12 @@ async def resend_code(db: AsyncSession, challenge_id: str) -> SignupChallenge:
     now = _now()
     challenge.code_hash = _hash_code(challenge.challenge_hash, code)
     challenge.expires_at = now + CODE_TTL
-    challenge.failed_attempts = 0
-    challenge.sends += 1
+    challenge.sends += 1  # the wrong-guess budget carries over: a resend gives no more guesses
     challenge.last_sent_at = now
     try:
-        await _send_code(challenge.email, challenge.profile.get("name") or "there", code)
+        await _send_code(
+            challenge.email, challenge.profile.get("name") or "there", code, bool(challenge.profile.get("existing_account"))
+        )
     except TwoFactorError:
         await db.rollback()
         raise
@@ -140,21 +148,9 @@ async def verify_code(db: AsyncSession, challenge_id: str, code: str) -> SignupC
     challenge = await _open(db, challenge_id)
     if _now() >= challenge.expires_at:
         raise TwoFactorError(400, "code_expired", "This code has expired. Request a new one.")
-
-    entered = "".join(code.split())
-    if not (len(entered) == 6 and entered.isdigit()) or not hmac.compare_digest(
-        _hash_code(challenge.challenge_hash, entered), challenge.code_hash
-    ):
-        challenge.failed_attempts += 1
-        left = MAX_FAILED_ATTEMPTS - challenge.failed_attempts
-        if left <= 0:
-            challenge.consumed_at = _now()
-            await db.commit()
-            raise TwoFactorError(429, "too_many_attempts", "Too many incorrect codes. Please fill in the form again.")
-        await db.commit()
-        raise TwoFactorError(
-            400, "code_incorrect", f"That code isn't right. {left} attempt{'s' if left != 1 else ''} left."
-        )
-
-    challenge.consumed_at = _now()
+    await use_attempt(
+        db, challenge, code,
+        ended_message="This sign-up has ended. Please fill in the form again.",
+        locked_message="Too many incorrect codes. Please fill in the form again.",
+    )
     return challenge

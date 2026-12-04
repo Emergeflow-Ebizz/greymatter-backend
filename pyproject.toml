@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "MedScribe API - patient-education content generation backend for the web and mobile apps"
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi==0.115.6",
+    "fastapi==0.165.0",
     "uvicorn[standard]==0.34.0",
     "sqlalchemy==2.0.36",
     "asyncpg==0.30.0",
@@ -13,8 +13,9 @@ dependencies = [
     "pydantic-settings==2.7.0",
     "passlib[bcrypt]==1.7.4",
     "bcrypt==4.2.1",
-    "pyjwt==2.10.1",
-    "python-multipart==0.0.20",
+    "pyjwt==2.15.1",
+    "python-multipart==0.0.34",
+    "redis==5.2.1",
     "email-validator==2.2.0",
     "boto3==1.43.101",
     "httpx==0.28.1",

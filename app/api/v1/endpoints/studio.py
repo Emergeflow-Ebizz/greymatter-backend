@@ -24,6 +24,7 @@ from app.api.v1.endpoints.projects import (
 )
 from app.core.config import settings
 from app.services.caption_keywords import keyword_suggestions, without_stock_disclaimer
+from app.core.rate_limit import AI_GUARD
 from app.core.deps import CurrentDoctor, CurrentPlatform, DbSession, require_web_client, web_only_message
 from app.models.doctor import Doctor
 from app.models.enums import AssetKey, ContentType, Language, PlanTier, SpendAction
@@ -62,7 +63,7 @@ from app.services.carousel_generation import (
 )
 from app.services.carousel_templates import get_template
 from app.services.content_package_pipeline import content_types_label
-from app.services.image_uploads import delete_stored_image, store_uploaded_image
+from app.services.image_uploads import delete_stored_image, safe_filename, store_uploaded_image
 from app.services.providers.image_generation.registry import get_image_generation_provider
 from app.services.providers.content_generation.registry import get_content_generation_provider
 from app.services.approvals import reopen_review
@@ -210,6 +211,9 @@ async def save_studio(project_id: int, body: StudioSaveRequest, doctor: CurrentD
             )
         require_tier(doctor, template.required_tier, template.name)
         project.template_id = template.id
+    elif "template_id" in body.model_fields_set and body.template_id is None and not project.template_layout:
+        # The picker's "No template". A designed template stays: its slides are made in it.
+        project.template_id = None
 
     known_images = {i.id for i in project.studio_images}
     for number, slide in enumerate(body.slides, start=1):
@@ -265,7 +269,7 @@ def _variant_background(background: str, base: StudioContent, base_language: Lan
     return f"{background}\n\n{story}" if background.strip() else story
 
 
-@router.post("/projects/{project_id}/variants", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)])
+@router.post("/projects/{project_id}/variants", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client), AI_GUARD])
 async def create_language_variant(
     project_id: int, body: LanguageRequest, doctor: CurrentDoctor, db: DbSession
 ) -> StudioWorkspaceOut:
@@ -320,7 +324,7 @@ async def create_language_variant(
 
 
 @router.post(
-    "/projects/{project_id}/caption/regenerate", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client)]
+    "/projects/{project_id}/caption/regenerate", response_model=StudioWorkspaceOut, dependencies=[Depends(require_web_client), AI_GUARD]
 )
 async def regenerate_studio_caption(
     project_id: int, body: CaptionRegenerateRequest, doctor: CurrentDoctor, db: DbSession
@@ -357,7 +361,8 @@ async def regenerate_studio_caption(
 
 
 def _slides_using(project: ContentProject, image_id: int) -> list[str]:
-    """Saved slides with this background, e.g. ["English slide 2", "Hindi slide 2"]."""
+    """Saved slides with this image as their background or as a designed template's picture,
+    e.g. ["English slide 2", "Hindi slide 2"]."""
     carousel = _asset(project, AssetKey.CAROUSEL)
     sources = [(project.language, ((carousel.content if carousel else None) or {}).get("slides", []))]
     sources += [(v.language, v.slides) for v in project.language_variants]
@@ -365,7 +370,10 @@ def _slides_using(project: ContentProject, image_id: int) -> list[str]:
         f"{language.value} slide {number}"
         for language, slides in sources
         for number, slide in enumerate(slides, start=1)
-        if (slide.get("background_image") or {}).get("image_id") == image_id
+        if image_id in (
+            (slide.get("background_image") or {}).get("image_id"),
+            (((slide.get("template") or {}).get("image")) or {}).get("image_id"),
+        )
     ]
 
 
@@ -394,7 +402,7 @@ async def upload_background_image(
             storage_key=stored.key,
             content_type=stored.content_type,
             size_bytes=stored.size_bytes,
-            original_filename=file.filename,
+            original_filename=safe_filename(file.filename),
         )
     )
     await db.commit()
@@ -421,14 +429,14 @@ async def delete_background_image(project_id: int, image_id: int, doctor: Curren
     storage_key = image.storage_key
     project.studio_images.remove(image)
     await db.commit()
-    await delete_stored_image(storage_key)
+    await delete_stored_image(storage_key, f"studio-backgrounds/{doctor.id}/")
     return await _workspace(db, doctor, project_id)
 
 
 @router.post(
     "/projects/{project_id}/backgrounds/regenerate",
     response_model=StudioBackgroundsOut,
-    dependencies=[Depends(require_web_client)],
+    dependencies=[Depends(require_web_client), AI_GUARD],
 )
 async def regenerate_backgrounds(
     project_id: int, body: BackgroundRegenerateRequest, doctor: CurrentDoctor, db: DbSession
@@ -456,7 +464,7 @@ async def regenerate_backgrounds(
     layout = await store_backgrounds(db, project, rendered, len(body.slides))
     await db.commit()
     for key in stale:
-        await delete_stored_image(key)
+        await delete_stored_image(key, f"studio-backgrounds/{doctor.id}/")
     return StudioBackgroundsOut(
         workspace=await _workspace(db, doctor, project_id),
         slide_backgrounds=[SlideBackgroundImage.model_validate(b) for b in layout if b is not None],
@@ -472,7 +480,7 @@ def _draft_image_ids(slides) -> set[int]:
 @router.post(
     "/projects/{project_id}/pictures/regenerate",
     response_model=StudioPictureOut,
-    dependencies=[Depends(require_web_client)],
+    dependencies=[Depends(require_web_client), AI_GUARD],
 )
 async def regenerate_picture(
     project_id: int, body: PictureRegenerateRequest, doctor: CurrentDoctor, db: DbSession
@@ -505,5 +513,5 @@ async def regenerate_picture(
     row = await store_picture(db, project, image)
     await db.commit()
     for key in stale:
-        await delete_stored_image(key)
+        await delete_stored_image(key, f"studio-backgrounds/{doctor.id}/")
     return StudioPictureOut(workspace=await _workspace(db, doctor, project_id), image=TemplateImage(image_id=row.id))

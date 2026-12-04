@@ -101,6 +101,15 @@ class ContentGenerationProvider(ABC):
         `seconds` (the length the doctor chose)."""
 
     @abstractmethod
+    async def expand_script(
+        self, topic: str, beats: list[dict[str, Any]], tone: str, language: str = "English", background: str = "",
+        audience: str = "Patients (general)", max_words: int = 200,
+    ) -> list[dict[str, Any]]:
+        """"Expand on this idea": the same beats, every line kept, with a few sentences added
+        that go deeper, the whole at most `max_words` spoken words. Same count and labels as
+        given; the caller sets the time ranges."""
+
+    @abstractmethod
     async def generate_carousel_content(
         self,
         topic: str,

@@ -4,8 +4,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, field_serializer, model_validator
 
-from app.models.enums import AssetKey, AssetStatus, ContentType, Language, ProjectStatus
+from app.core.features import check_content_types_offered
+from app.models.enums import AssetKey, AssetStatus, ContentType, ExportDestination, Language, ProjectStatus
 from app.services.caption_keywords import without_stock_disclaimer
+from app.services.content_safety import safety_flags
 from app.services.providers.common import MAX_CAROUSEL_SLIDES, MAX_VIDEO_SECONDS, MIN_CAROUSEL_SLIDES, MIN_VIDEO_SECONDS
 from app.services.providers.storage.registry import get_storage_provider
 
@@ -35,6 +37,8 @@ class ContentChoice(BaseModel):
         chosen = list(dict.fromkeys(self.content_types or ([self.content_type] if self.content_type else [])))
         if not chosen:
             raise ValueError("Choose at least one content type.")
+        # Before "All" absorbs the rest, so a switched-off type is named, not hidden in it.
+        check_content_types_offered(chosen)
         if ContentType.ALL in chosen:
             chosen = [ContentType.ALL]
         self.content_types = chosen
@@ -43,11 +47,12 @@ class ContentChoice(BaseModel):
 
 
 class ProjectCreate(ContentChoice):
-    name: str
-    topic: str
+    # Limits match the database columns, checked before any AI call is made.
+    name: str = Field(min_length=1, max_length=255)
+    topic: str = Field(min_length=1, max_length=500)
     language: Language = Language.ENGLISH
-    audience: str = "Patients (general)"
-    tone: str = "Educational"
+    audience: str = Field(default="Patients (general)", max_length=255)
+    tone: str = Field(default="Educational", max_length=100)
     template_id: int | None = None
     weekly_plan_day_id: int | None = None
     idea: ContentIdeaOut | None = None
@@ -81,6 +86,8 @@ class ProjectDraftSave(BaseModel):
 
     @model_validator(mode="after")
     def _small_state(self) -> "ProjectDraftSave":
+        # A draft becomes the project, so it can't hold a type a new project can't use.
+        check_content_types_offered(self.content_types)
         if len(json.dumps(self.state, ensure_ascii=False)) > MAX_DRAFT_STATE_CHARS:
             raise ValueError("The draft is too large to save.")
         return self
@@ -91,14 +98,17 @@ class ProjectIdeasRequest(ContentChoice):
 
     topic: str = Field(min_length=1, max_length=300)
     language: Language = Language.ENGLISH
-    audience: str = "Patients (general)"
-    tone: str = "Educational"
+    audience: str = Field(default="Patients (general)", max_length=255)
+    tone: str = Field(default="Educational", max_length=100)
     template_id: int | None = None
     weekly_plan_day_id: int | None = None
     details: str = Field(default="", max_length=MAX_IDEA_DETAILS)
     """Refine: the doctor's own description of the idea they want."""
     previous: list[Annotated[str, Field(max_length=200)]] = Field(default_factory=list, max_length=20)
     """Titles of the ideas already shown, so a refined round doesn't repeat them."""
+    count: int = Field(default=IDEA_COUNT, ge=1, le=IDEA_COUNT)
+    """How many ideas to write. The web app asks for one at a time (the next only when the
+    doctor moves on, with the earlier titles in `previous`); the mobile app gets all five."""
 
 
 class ProjectIdeasOut(BaseModel):
@@ -111,8 +121,8 @@ class IdeaRefineRequest(ContentChoice):
 
     topic: str = Field(min_length=1, max_length=300)
     language: Language = Language.ENGLISH
-    audience: str = "Patients (general)"
-    tone: str = "Educational"
+    audience: str = Field(default="Patients (general)", max_length=255)
+    tone: str = Field(default="Educational", max_length=100)
     template_id: int | None = None
     weekly_plan_day_id: int | None = None
     idea: ContentIdeaOut
@@ -131,6 +141,12 @@ class AssetOut(BaseModel):
     status: AssetStatus
     content: dict | None
     file_url: str | None
+
+    @computed_field
+    @property
+    def safety_flags(self) -> list[str]:
+        """Medical claims the doctor should double-check while reviewing (app/services/content_safety.py)."""
+        return safety_flags(self.content) if self.content else []
 
     @field_serializer("content")
     def _loadable_urls(self, content: dict | None) -> dict | None:
@@ -203,6 +219,15 @@ class ProjectOut(BaseModel):
         return self
 
 
+class AssetStateOut(BaseModel):
+    """An asset in the projects list: which one and whether it is ready, without its content."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    key: AssetKey
+    status: AssetStatus
+
+
 class ProjectListOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -215,6 +240,8 @@ class ProjectListOut(BaseModel):
     status: ProjectStatus
     updated_at: datetime
     draft_state: dict | None = Field(default=None, exclude=True)
+    assets: list[AssetStateOut] = []
+    """So the list can tell which In Review projects are ready to send for approval."""
 
     @computed_field
     @property
@@ -224,7 +251,7 @@ class ProjectListOut(BaseModel):
 
 
 class ProjectUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=255)
     template_id: int | None = None
 
 
@@ -241,8 +268,9 @@ class MarkReviewedRequest(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    destinations: list[str]
-    """Values from ExportDestination: 'instagram', 'facebook', 'device'."""
+    destinations: list[ExportDestination] = Field(min_length=1, max_length=len(ExportDestination))
+    """'instagram', 'facebook' or 'device'. The web project page sends one at a time, and
+    settings.single_export_destination holds every client to that."""
 
 
 class CarouselBackgroundRequest(BaseModel):

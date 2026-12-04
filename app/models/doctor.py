@@ -61,6 +61,10 @@ class DoctorSession(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     revoked: Mapped[bool] = mapped_column(Boolean, default=False)
+    previous_refresh_jti: Mapped[str | None] = mapped_column(String(64), index=True)
+    """The refresh token this session replaced last. Presented again after a short grace
+    period, it means a copy of an old token is in use, and the session is revoked."""
+    refresh_rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     doctor: Mapped["Doctor"] = relationship(back_populates="sessions")
 

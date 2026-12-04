@@ -1,11 +1,11 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
-from app.schemas.doctor import DoctorProfile
-from app.schemas.project import ProjectOut
-from app.schemas.studio import StudioWorkspaceOut
+from app.models.enums import ContentType, Language, ProjectStatus
+from app.schemas.doctor import PublicDoctorProfile
+from app.schemas.studio import StudioDesign, StudioImageOut, StudioWorkspaceOut
 
 MAX_APPROVAL_PROJECTS = 20
 
@@ -27,9 +27,49 @@ class ApprovalCreatedOut(BaseModel):
     expires_at: datetime
 
 
+class PublicProjectOut(BaseModel):
+    """A project as the public review page sees it: what it is and its content. Never its
+    draft, strategy, reference images (clinical scans), or who the approval went to."""
+
+    id: int
+    name: str
+    topic: str
+    content_type: ContentType
+    content_types: list[ContentType] = []
+    language: Language
+    status: ProjectStatus
+    template_id: int | None = None
+    template_layout: str | None = None
+    assets: list[dict] = []
+
+
+class PublicBrandSettings(BaseModel):
+    brand_preferences: dict = {}
+
+
+class PublicWorkspaceOut(BaseModel):
+    """The parts of the Content Studio workspace the review page draws with."""
+
+    doctor: PublicDoctorProfile
+    settings: PublicBrandSettings
+    design: StudioDesign
+    template_layout: str | None = None
+    background_images: list[StudioImageOut] = []
+
+    @classmethod
+    def from_workspace(cls, workspace: StudioWorkspaceOut, doctor: PublicDoctorProfile) -> "PublicWorkspaceOut":
+        return cls(
+            doctor=doctor,
+            settings=PublicBrandSettings(brand_preferences=workspace.settings.brand_preferences or {}),
+            design=workspace.design,
+            template_layout=workspace.template_layout,
+            background_images=workspace.background_images,
+        )
+
+
 class ApprovalItemOut(BaseModel):
-    project: ProjectOut
-    workspace: StudioWorkspaceOut | None = None
+    project: PublicProjectOut
+    workspace: PublicWorkspaceOut | None = None
     """What the web Content Studio shows for the project (its slides, design and doctor
     lockup), so the review page draws it exactly; null when it has no carousel or post."""
     decision: Literal["pending", "approved", "changes_requested"]
@@ -39,7 +79,7 @@ class ApprovalItemOut(BaseModel):
 class ApprovalReviewOut(BaseModel):
     """The public review page behind the emailed link."""
 
-    doctor: DoctorProfile
+    doctor: PublicDoctorProfile
     message: str | None = None
     expires_at: datetime
     items: list[ApprovalItemOut]
@@ -50,6 +90,13 @@ class ApprovalDecision(BaseModel):
     approved: bool
     comment: str | None = Field(default=None, max_length=1000)
     """What to change, when not approved."""
+
+    @model_validator(mode="after")
+    def _changes_say_what(self) -> "ApprovalDecision":
+        # The review page asks for a comment before "Request changes" can be sent.
+        if not self.approved and not (self.comment or "").strip():
+            raise ValueError("Say what should change.")
+        return self
 
 
 class ApprovalDecisionsRequest(BaseModel):

@@ -1,6 +1,5 @@
-from datetime import datetime, timezone
-
-from sqlalchemy import select
+from sqlalchemy import func, select, text, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -13,14 +12,28 @@ from app.models.usage import UsageLedgerEntry, UsageQuota
 _TIER_RANK = {PlanTier.FREE: 0, PlanTier.PRO: 1, PlanTier.PREMIUM: 2}
 
 
+_PERIOD = text("interval '1 month'")
+
+
 async def get_or_create_quota(db: AsyncSession, doctor_id: int) -> UsageQuota:
-    result = await db.execute(select(UsageQuota).where(UsageQuota.doctor_id == doctor_id))
-    quota = result.scalar_one_or_none()
-    if quota is None:
-        quota = UsageQuota(doctor_id=doctor_id, period_start=datetime.now(timezone.utc), credits_used=0, images_used=0)
-        db.add(quota)
-        await db.flush()
-    return quota
+    """The doctor's quota row for the current month. Created race-free (two first requests
+    can't both insert it), and rolled over to a fresh month once a month has passed."""
+    await db.execute(
+        insert(UsageQuota)
+        .values(doctor_id=doctor_id, period_start=func.now(), credits_used=0, images_used=0)
+        .on_conflict_do_nothing(constraint="uq_usage_quota_doctor")
+    )
+    await db.execute(
+        update(UsageQuota)
+        .where(UsageQuota.doctor_id == doctor_id, UsageQuota.period_start <= func.now() - _PERIOD)
+        .values(period_start=func.now(), credits_used=0, images_used=0)
+        .execution_options(synchronize_session=False)
+    )
+    return (
+        await db.execute(
+            select(UsageQuota).where(UsageQuota.doctor_id == doctor_id).execution_options(populate_existing=True)
+        )
+    ).scalar_one()
 
 
 async def get_plan_definition(db: AsyncSession, tier: PlanTier) -> PlanDefinition:
@@ -51,18 +64,36 @@ async def spend(
     images: int = 0,
     reference: str | None = None,
 ) -> UsageQuota:
+    """Charges the doctor in one conditional UPDATE: the limit check and the new totals are a
+    single statement, so requests at the same moment can't all pass the check or overwrite
+    each other's totals. During the beta no limit applies, but use is still recorded."""
+    if credits < 0 or images < 0:
+        raise ValueError("spend amounts can't be negative")
     plan = await get_plan_definition(db, doctor.plan_tier)
-    quota = await get_or_create_quota(db, doctor.id)
+    await get_or_create_quota(db, doctor.id)
 
-    if settings.beta_mode:
-        pass  # no limits during the beta; what was used is still recorded below
-    elif quota.credits_used + credits > plan.monthly_credits:
-        raise QuotaExceededError("Monthly credit limit reached - upgrade to continue.")
-    elif quota.images_used + images > plan.monthly_images:
+    charge = (
+        update(UsageQuota)
+        .where(UsageQuota.doctor_id == doctor.id)
+        .values(credits_used=UsageQuota.credits_used + credits, images_used=UsageQuota.images_used + images)
+        .returning(UsageQuota.id)
+        .execution_options(synchronize_session=False)
+    )
+    if not settings.beta_mode:
+        charge = charge.where(
+            UsageQuota.credits_used + credits <= plan.monthly_credits,
+            UsageQuota.images_used + images <= plan.monthly_images,
+        )
+    if await db.scalar(charge) is None:
+        quota = await get_or_create_quota(db, doctor.id)
+        if quota.credits_used + credits > plan.monthly_credits:
+            raise QuotaExceededError("Monthly credit limit reached - upgrade to continue.")
         raise QuotaExceededError("Monthly image limit reached - upgrade to continue.")
 
-    quota.credits_used += credits
-    quota.images_used += images
     db.add(UsageLedgerEntry(doctor_id=doctor.id, action=action, credits_spent=credits, images_spent=images, reference=reference))
     await db.flush()
-    return quota
+    return (
+        await db.execute(
+            select(UsageQuota).where(UsageQuota.doctor_id == doctor.id).execution_options(populate_existing=True)
+        )
+    ).scalar_one()

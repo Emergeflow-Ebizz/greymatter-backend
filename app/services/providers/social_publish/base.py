@@ -16,4 +16,11 @@ class SocialPublishProvider(ABC):
 
     @abstractmethod
     async def publish_asset(self, doctor_id: int, platform: str, asset: dict[str, Any]) -> dict[str, Any]:
-        """Publish a single ready asset to `platform` and return {status, remote_id}."""
+        """Publish a single ready asset to `platform` and return {status, remote_id}.
+
+        `asset["idempotency_key"]` is the same for the same asset, content and destination. A real
+        adapter must store the remote id per key and return it instead of posting again.
+        Before a real adapter ships it also needs: OAuth with a single-use `state` bound to the
+        session and an exact redirect URI, the smallest scopes that publish, page tokens
+        encrypted at rest (never logged or returned by the API), and token revocation on
+        disconnect."""

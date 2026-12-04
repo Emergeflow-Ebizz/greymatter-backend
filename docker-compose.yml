@@ -6,7 +6,7 @@ services:
       POSTGRES_PASSWORD: medscribe
       POSTGRES_DB: medscribe
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -18,8 +18,8 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
-    # Reserved for future background-job / rate-limit use; the API does not require it today.
+      - "127.0.0.1:6379:6379"
+    # Rate limits and the AI allowance (RATE_LIMIT_BACKEND=redis). Dev ports listen on this machine only.
 
   api:
     build: .
@@ -27,7 +27,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://medscribe:medscribe@postgres:5432/medscribe
     ports:
-      - "8010:8000"
+      - "127.0.0.1:8010:8000"
     depends_on:
       postgres:
         condition: service_healthy

@@ -45,16 +45,17 @@ async def get_current_doctor(
     if doctor is None or not doctor.is_active:
         raise _CREDENTIALS_ERROR
 
-    # sid-less tokens predate session-bound access tokens - they stay valid until they
-    # expire (minutes), so already signed-in web and mobile users aren't kicked out.
+    # Every access token names its session ("sid"), so signing out or revoking a device takes
+    # effect at once. Tokens from before sessions existed have long expired: none is accepted.
     session_id = payload.get("sid")
-    if session_id is not None:
-        session_result = await db.execute(
-            select(DoctorSession.revoked).where(DoctorSession.id == session_id, DoctorSession.doctor_id == doctor_id)
-        )
-        revoked = session_result.scalar_one_or_none()
-        if revoked is None or revoked:
-            raise _CREDENTIALS_ERROR
+    if not isinstance(session_id, int):
+        raise _CREDENTIALS_ERROR
+    session_result = await db.execute(
+        select(DoctorSession.revoked).where(DoctorSession.id == session_id, DoctorSession.doctor_id == doctor_id)
+    )
+    revoked = session_result.scalar_one_or_none()
+    if revoked is None or revoked:
+        raise _CREDENTIALS_ERROR
     return doctor
 
 

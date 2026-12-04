@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -22,7 +23,25 @@ def _image_bytes_response(data: bytes):
     response = MagicMock()
     response.raise_for_status = MagicMock()
     response.content = data
+
+    async def aiter_bytes():
+        yield data
+
+    response.aiter_bytes = aiter_bytes
     return response
+
+
+def _http_client() -> MagicMock:
+    """A fake httpx client. Downloads are streamed (client.stream("GET", url)); the fake
+    answers them with whatever `get` is set to return next, so tests set `get` as before."""
+    fake_client = MagicMock()
+
+    @asynccontextmanager
+    async def stream(method, url, **kwargs):
+        yield await fake_client.get(url)
+
+    fake_client.stream = stream
+    return fake_client
 
 
 @pytest.mark.asyncio
@@ -33,7 +52,7 @@ async def test_generate_images_from_specs_runs_in_parallel_downloads_and_uploads
     predict_response = _prediction_response("succeeded", output=["https://replicate.delivery/tmp/fake.png"])
     download_response = _image_bytes_response(b"fake-image-bytes")
 
-    fake_client = MagicMock()
+    fake_client = _http_client()
     fake_client.post = AsyncMock(return_value=predict_response)
     fake_client.get = AsyncMock(return_value=download_response)
     fake_client.__aenter__ = AsyncMock(return_value=fake_client)
@@ -70,7 +89,7 @@ async def test_prompt_sent_to_flux_contains_no_account_or_user_data():
     predict_response = _prediction_response("succeeded", output=["https://replicate.delivery/tmp/fake.png"])
     download_response = _image_bytes_response(b"bytes")
 
-    fake_client = MagicMock()
+    fake_client = _http_client()
     fake_client.post = AsyncMock(return_value=predict_response)
     fake_client.get = AsyncMock(return_value=download_response)
     fake_client.__aenter__ = AsyncMock(return_value=fake_client)
@@ -96,7 +115,7 @@ async def test_run_flux_polls_until_succeeded_when_initial_response_not_terminal
     succeeded = _prediction_response("succeeded", output=["https://replicate.delivery/tmp/fake.png"])
     download_response = _image_bytes_response(b"bytes")
 
-    fake_client = MagicMock()
+    fake_client = _http_client()
     fake_client.post = AsyncMock(return_value=processing)
     fake_client.get = AsyncMock(side_effect=[succeeded, download_response])
     fake_client.__aenter__ = AsyncMock(return_value=fake_client)
@@ -121,7 +140,7 @@ async def test_failed_prediction_raises_runtime_error():
     failed = _prediction_response("failed")
     failed.json.return_value["error"] = "model overloaded"
 
-    fake_client = MagicMock()
+    fake_client = _http_client()
     fake_client.post = AsyncMock(return_value=failed)
     fake_client.__aenter__ = AsyncMock(return_value=fake_client)
     fake_client.__aexit__ = AsyncMock(return_value=False)
@@ -159,7 +178,7 @@ def test_flux_prompt_for_a_panorama_asks_for_one_seamless_scene():
 async def test_flux_renders_the_frame_the_app_chose_with_the_shared_seed():
     spec = ImageSpec(subject="s", medical_context="m", visual_concept="v", style="st", composition="c", aspect_ratio="21:9",
                      panels=4, seed=42)
-    fake_client = MagicMock()
+    fake_client = _http_client()
     fake_client.post = AsyncMock(return_value=_prediction_response("succeeded", output=["https://replicate.delivery/tmp/x.png"]))
     fake_client.get = AsyncMock(return_value=_image_bytes_response(b"png"))
     fake_client.__aenter__ = AsyncMock(return_value=fake_client)
@@ -187,7 +206,7 @@ def _throttled(retry_after: str | None = "3"):
 
 
 def _client(post_responses, get_response=None):
-    fake_client = MagicMock()
+    fake_client = _http_client()
     fake_client.post = AsyncMock(side_effect=post_responses)
     fake_client.get = AsyncMock(return_value=get_response)
     fake_client.__aenter__ = AsyncMock(return_value=fake_client)
