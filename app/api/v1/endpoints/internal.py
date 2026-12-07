@@ -10,6 +10,7 @@ import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Header, HTTPException, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import selectinload
 
@@ -23,7 +24,16 @@ from app.services import admin_events
 from app.services.approvals import reopen_review
 from app.services.content_package_pipeline import assets_for_types
 from app.services.image_uploads import delete_stored_image
-from app.services.template_designs import MAX_DESIGN_BYTES, DesignError, design_urls, save_design
+from app.services import design_placeholders
+from app.services.template_designs import (
+    MAX_DESIGN_BYTES,
+    DesignError,
+    PlaceholderError,
+    background_urls,
+    design_urls,
+    save_design,
+    update_placeholders,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +118,18 @@ async def retry_generation(project_id: int, db: DbSession) -> dict:
 # ---------- Uploaded template designs ----------
 
 def _design_out(template: Template) -> dict:
-    return {"template_id": template.id, "pages": design_urls(template)}
+    """The design for the admin panel: `pages` as designed (page 1 = the cover); with
+    placeholders, also `backgrounds` (the pages without their text, behind the slides),
+    the page `size` in points and each page's `placeholders`."""
+    spec = template.design_spec or {}
+    pages = spec.get("pages")
+    return {
+        "template_id": template.id,
+        "pages": design_urls(template),
+        "backgrounds": background_urls(template) if pages else [],
+        "size": spec.get("size"),
+        "placeholders": design_placeholders.public(pages) if pages else None,
+    }
 
 
 async def _design_template(db: DbSession, template_id: int) -> Template:
@@ -149,12 +170,36 @@ async def upload_template_design(template_id: int, db: DbSession, file: UploadFi
     return _design_out(template)
 
 
+class PlaceholderEdits(BaseModel):
+    placeholders: list[dict] = Field(min_length=1, max_length=400)
+    """Each {"id": "p1-2", field: value, ...}: role (content | brand | fixed), name, hint,
+    max_chars, source (a brand box's detail), font, weight, italic, size, line_height,
+    color, align, uppercase, remove_decorations, x, y, w, h, angle."""
+
+
+@router.patch("/templates/{template_id}/design/placeholders")
+async def edit_template_placeholders(template_id: int, body: PlaceholderEdits, db: DbSession) -> dict:
+    """The admin's corrections to the detected placeholders. The slide backgrounds are
+    drawn again (a fixed text stays in them; content and brand text is taken out). Doctors
+    see the change at once; carousels already made keep their own copy."""
+    template = await _design_template(db, template_id)
+    try:
+        replaced = await update_placeholders(template, body.placeholders)
+    except PlaceholderError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    await db.commit()
+    await _delete_design_pages(template_id, replaced)
+    return _design_out(template)
+
+
 @router.delete("/templates/{template_id}/design")
 async def remove_template_design(template_id: int, db: DbSession) -> dict:
     """Removes the uploaded design: the template becomes a plain carousel again."""
     template = await _design_template(db, template_id)
-    replaced = list(template.design_pages or [])
+    spec = template.design_spec or {}
+    replaced = list(template.design_pages or []) + list(spec.get("previews") or []) + ([spec["source"]] if spec.get("source") else [])
     template.design_pages = None
+    template.design_spec = None
     await db.commit()
     await _delete_design_pages(template_id, replaced)
     return _design_out(template)

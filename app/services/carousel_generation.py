@@ -143,7 +143,8 @@ async def attach_backgrounds(db: AsyncSession, project: ContentProject, draft: C
     from app.services.template_designs import attach_design  # avoids an import cycle
 
     if project.template_design:
-        layout = await attach_design(db, project, project.template_design, len(draft.slides))
+        pages = [(slide.get("design") or {}).get("page") for slide in draft.slides]
+        layout = await attach_design(db, project, project.template_design, len(draft.slides), pages)
     else:
         layout = await store_backgrounds(db, project, draft.backgrounds, len(draft.slides))
     slides = with_backgrounds(draft.slides, layout)

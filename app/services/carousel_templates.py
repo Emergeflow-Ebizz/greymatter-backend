@@ -77,6 +77,12 @@ class CarouselTemplate:
     order: tuple[int, ...] = ()
     """Each slide's layout number among the template's own layouts (see `sized`). Empty =
     the template's own slides, in order."""
+    design: tuple[tuple[dict, ...], ...] = ()
+    """An uploaded design's placeholders (app/services/design_placeholders.py), per page:
+    its content and brand boxes, a brand box with its `text` filled in. Its slides are
+    stored with a `design` (the page and its boxes with their words), not `template` fields."""
+    design_aspect: float = 1.25
+    """An uploaded design's page height over its width (1.25 = 4:5)."""
 
     @property
     def image_slots(self) -> list[tuple[int, str]]:
@@ -938,6 +944,13 @@ def template_brief(template: CarouselTemplate) -> str:
         "own fixed layout, so fill every field below and keep inside each character limit (the boxes are a fixed "
         "size). Numbers are typical, widely accepted reference values only, never study results.",
     ]
+    if template.design:
+        lines.append(
+            "Each field is a text box in an uploaded design. Its hint quotes the design's sample words, written "
+            "about another subject: write about this carousel's topic instead, keeping the field's role and shape "
+            "(about as long, the same number of lines, capitals where the sample has them). Never copy the sample "
+            "words. No line breaks: the box wraps the words."
+        )
     first_use: dict[int, int] = {}
     for i, slide in enumerate(template.slides):
         layout = template.layout_of(i)
@@ -1002,9 +1015,33 @@ def _clean(value: Any, limit: int) -> str:
     return str(value or "").strip()[: max(limit * 2, 40)]
 
 
+def design_words(boxes: list[dict]) -> tuple[str, str]:
+    """A design slide's heading and body for the rest of the app: its title box (else its
+    first content box) and its body box."""
+    content = [b for b in boxes if b.get("role") == "content"]
+    title = next((b for b in content if b.get("name") == "title"), content[0] if content else None)
+    body = next((b for b in content if b.get("name") == "body" and b is not title), None)
+    return (title or {}).get("text", "")[:160], (body or {}).get("text", "")[:500]
+
+
+def design_slide(template: CarouselTemplate, index: int, given: dict[str, Any]) -> dict:
+    """One slide of an uploaded design: its page and every box with its words."""
+    from app.services.design_placeholders import slide_box
+
+    page = template.layout_of(index)
+    boxes = [
+        slide_box(p, _clean(given.get(p["name"]), p["max_chars"]) if p["role"] == "content" else p.get("text", ""))
+        for p in template.design[page]
+    ]
+    heading, body = design_words(boxes)
+    return {"heading": heading, "body": body, "design": {"page": page, "aspect": template.design_aspect, "boxes": boxes}}
+
+
 def parse_template_slides(template: CarouselTemplate, raw: dict[str, Any]) -> list[dict]:
     """The model's answer as stored slides: every layout field present (empty if missing),
     lists and items cut or padded to the layout's counts, heading/body mirrored."""
+    if template.design:
+        return [design_slide(template, i, raw.get(f"slide_{i + 1}") or {}) for i in range(len(template.slides))]
     slides: list[dict] = []
     for i, layout in enumerate(template.slides):
         given = raw.get(f"slide_{i + 1}") or {}

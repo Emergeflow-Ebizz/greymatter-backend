@@ -62,6 +62,7 @@ from app.services.carousel_generation import (
     store_picture,
 )
 from app.services.carousel_templates import get_template
+from app.services.template_designs import carousel_template_for
 from app.services.content_package_pipeline import content_types_label
 from app.services.image_uploads import delete_stored_image, safe_filename, store_uploaded_image
 from app.services.providers.image_generation.registry import get_image_generation_provider
@@ -224,7 +225,7 @@ async def save_studio(project_id: int, body: StudioSaveRequest, doctor: CurrentD
             )
         if slide.template and slide.template.image and slide.template.image.image_id not in known_images:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Slide {number}'s picture isn't on this project.")
-    sized = get_template(project.template_layout, project.slide_count)
+    sized = await carousel_template_for(db, project)
     if sized and len(body.slides) != len(sized.slides):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=f"A {sized.name} carousel keeps its {len(sized.slides)} slides.",
@@ -288,7 +289,7 @@ async def create_language_variant(
         db, doctor, SpendAction.TRANSLATION, credits=LANGUAGE_VERSION_CREDITS, reference=f"project:{project.id}:{body.language.value}"
     )
 
-    template = get_template(project.template_layout, len(base.slides))
+    template = await carousel_template_for(db, project, len(base.slides))
     package = await get_content_generation_provider().generate_content_package(
         project.topic, content_types_label(project.content_types), project.audience, project.tone, body.language.value,
         slide_count=len(base.slides),
@@ -309,6 +310,12 @@ async def create_language_variant(
             # The template's picture stays the one on the base slide.
             picture = original.template.image.model_dump() if original.template and original.template.image else None
             slide["template"] = {**new["template"], "image": picture}
+        if isinstance(new.get("design"), dict) and original.design is not None:
+            # The boxes stay where the doctor has them; only the content boxes' words change.
+            words = {b["id"]: b["text"] for b in new["design"]["boxes"] if b.get("role") == "content"}
+            slide["design"] = {**original.design.model_dump(), "boxes": [
+                {**b.model_dump(), "text": words.get(b.id, b.text)} for b in original.design.boxes
+            ]}
         slides.append(slide)
     caption = _with_footer(
         {"caption": package.caption, "hashtags": package.hashtags}, await _caption_footer(db, project, body.language.value)

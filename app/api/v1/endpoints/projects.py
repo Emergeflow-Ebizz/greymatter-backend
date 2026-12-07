@@ -81,7 +81,7 @@ from app.services.carousel_generation import (
 from app.services.content_package_pipeline import assets_for_types, content_types_label, generate_project_content
 from app.services.providers.social_publish.registry import get_social_publish_provider
 from app.services.providers.storage.registry import get_storage_provider
-from app.services.carousel_templates import get_template
+from app.services.template_designs import carousel_template_for, placeholder_pages
 from app.services.brand_colours import doctor_colours, in_brand_colours
 from app.services.studio_design import brand_background, default_design
 from app.services import admin_events
@@ -262,7 +262,8 @@ async def _slide_count(db: DbSession, body: ProjectCreate) -> int | None:
         return None
     if body.template_id is not None and body.slide_count is None:
         template = await db.get(Template, body.template_id)
-        if template is not None and template.layout:
+        # An uploaded design with placeholders has a slide per page, like a designed template.
+        if template is not None and (template.layout or placeholder_pages(template) is not None):
             return None
     return body.slide_count or DEFAULT_CAROUSEL_SLIDES
 
@@ -450,7 +451,7 @@ async def _generate_all_assets(db: DbSession, project: ContentProject) -> list[s
         background=await _project_background(db, project),
         # The project's own assets: older "All" projects also hold an image set.
         parts={asset.key for asset in project.assets} or set(assets_for_types(project.content_types)),
-        carousel_template=get_template(project.template_layout, project.slide_count),
+        carousel_template=await carousel_template_for(db, project),
         video_seconds=project.video_seconds or DEFAULT_VIDEO_SECONDS,
         slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
         carousel_backgrounds=not project.template_design,
@@ -573,7 +574,7 @@ async def _fill_asset(
         draft = await build_carousel_draft(
             content_provider, image_provider, project.topic, content_types_label(project.content_types), project.audience, project.tone,
             reference_images=references, language=language, background=background,
-            template=get_template(project.template_layout, project.slide_count), slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
+            template=await carousel_template_for(db, project), slide_count=project.slide_count or DEFAULT_CAROUSEL_SLIDES,
             backgrounds=not project.template_design,
         )
         asset.content = await attach_backgrounds(db, project, draft)

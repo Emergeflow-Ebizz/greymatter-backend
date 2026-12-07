@@ -23,3 +23,9 @@ class Template(Base):
     """An uploaded design (app/services/template_designs.py): the storage keys of its page
     images, in order. A carousel made with it gets page 1 behind its cover and the other
     pages, in turn, behind the rest. Uploaded by the admin panel; never with a layout."""
+    design_spec: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True))
+    """An uploaded PDF design's placeholders (app/services/design_placeholders.py):
+    {"source": the PDF's storage key, "previews": page images as designed, "size": [w, h]
+    in points, "pages": [[placeholder, ...] per page]}. design_pages are then the pages with
+    the placeholders' text taken out, and the doctor's words are drawn in their boxes. None
+    for an image upload or a design uploaded before placeholders."""

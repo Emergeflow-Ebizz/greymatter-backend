@@ -207,6 +207,41 @@ def _https_only(value: str | None) -> str | None:
 HttpsUrl = Annotated[str, AfterValidator(_https_only)]
 
 
+class DesignBox(BaseModel):
+    """One text box of an uploaded design's slide (app/services/design_placeholders.py):
+    where and how its words are drawn, and the words. The web app draws it; positions are
+    fractions of the page, sizes fractions of its width."""
+
+    id: str = Field(max_length=16, pattern=r"^p\d{1,2}-\d{1,3}$")
+    role: Literal["content", "brand"]
+    name: str = Field(max_length=24, pattern=r"^[a-z][a-z0-9_]*$")
+    source: Literal["doctor_name", "clinic_name", "phone", "clinic_address"] | None = None
+    x: float = Field(ge=-0.5, le=1.5)
+    y: float = Field(ge=-0.5, le=1.5)
+    w: float = Field(gt=0, le=2)
+    h: float = Field(gt=0, le=2)
+    angle: float = Field(default=0, ge=-180, le=180)
+    font: FontFamily = "Inter"
+    weight: int = Field(default=400, ge=100, le=900)
+    italic: bool = False
+    size: float = Field(ge=0.005, le=0.4)
+    line_height: float = Field(default=1.2, ge=0.6, le=3)
+    color: HexColor = "#000000"
+    align: Literal["left", "center", "right"] = "left"
+    uppercase: bool = False
+    text: str = Field(default="", max_length=800)
+
+
+class DesignSlideFields(BaseModel):
+    """A slide made with an uploaded design: which page of it is behind the slide (its
+    background_image), and the text boxes drawn over it."""
+
+    page: int = Field(ge=0, lt=MAX_SLIDES)
+    aspect: float = Field(default=1.25, ge=0.5, le=2.5)
+    """The page's height over its width: the slide is drawn at this shape."""
+    boxes: list[DesignBox] = Field(default_factory=list, max_length=40)
+
+
 class StudioSlide(BaseModel):
     heading: str = Field(max_length=160)
     body: str = Field(default="", max_length=500)
@@ -224,10 +259,18 @@ class StudioSlide(BaseModel):
     elements: dict[ElementKey, SlideElement] = Field(default_factory=dict, max_length=MAX_SLIDE_ELEMENTS)
     """The template's decorative elements the doctor moved, resized, recoloured or hid, by key."""
 
+    design: DesignSlideFields | None = None
+    """An uploaded design's page and text boxes (projects made with one); heading/body
+    mirror its title and body boxes."""
+
     @model_validator(mode="after")
     def _mirror_template_words(self) -> "StudioSlide":
         if self.template is not None:
             self.heading, self.body = self.template.title[:160], self.template.body[:500]
+        elif self.design is not None:
+            from app.services.carousel_templates import design_words
+
+            self.heading, self.body = design_words([b.model_dump() for b in self.design.boxes])
         return self
 
 
