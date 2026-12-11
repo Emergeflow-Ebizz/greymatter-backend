@@ -151,6 +151,9 @@ class Settings(BaseSettings):
     news_country: str | None = "IN"
     """Two-letter country to localize news search results to; blank for no preference."""
     gnews_api_key: str | None = None
+    google_places_api_key: str | None = None
+    """Google Places API (New) key for the sign-up flow's clinic search. Without one the
+    search finds nothing and doctors type their clinic details in."""
 
     # AWS S3 - used by the storage provider when STORAGE_PROVIDER=s3.
     aws_access_key_id: str | None = None

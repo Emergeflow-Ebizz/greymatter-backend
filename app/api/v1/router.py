@@ -4,6 +4,7 @@ from app.api.v1.endpoints import (
     approvals,
     auth,
     notifications,
+    places,
     plans,
     projects,
     settings,
@@ -26,3 +27,4 @@ api_router.include_router(notifications.router)
 api_router.include_router(settings.router)
 api_router.include_router(studio.router)
 api_router.include_router(approvals.router)
+api_router.include_router(places.router)

@@ -1,4 +1,5 @@
 import logging
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
@@ -37,6 +38,7 @@ from app.models.notification import NotificationSettings
 from app.models.settings import DEFAULT_BRAND_PREFERENCES, DoctorSettings
 from app.schemas.auth import (
     LoginChallengeOut,
+    LoginCodeRequest,
     LoginCodeResendRequest,
     LoginCodeVerifyRequest,
     LoginRequest,
@@ -182,7 +184,13 @@ async def register(body: RegisterRequest, request: Request, db: DbSession) -> Si
     An address that already has an account gets the same answer, so the form can't be used
     to find out who has one; its owner is emailed "you already have an account" instead of a code."""
     profile = {field: getattr(body, field) for field in _PROFILE_FIELDS}
-    profile["hashed_password"] = hash_password(body.password)
+    if body.password is None:
+        # Passwordless: an unguessable password nobody knows. The account signs in with
+        # emailed codes, and "Forgot password" can still set a real one later.
+        profile["hashed_password"] = hash_password(secrets.token_urlsafe(32))
+        profile["passwordless"] = True
+    else:
+        profile["hashed_password"] = hash_password(body.password)
     if body.brand is not None:
         profile["brand"] = body.brand.model_dump(exclude_none=True)
     existing = await _doctor_by_email(db, body.email)
@@ -211,6 +219,10 @@ async def verify_registration(
         email=challenge.email.strip().lower(),
         hashed_password=profile["hashed_password"],
         **{field: profile.get(field) for field in _PROFILE_FIELDS},
+        # The one-page form (with a password) asks for everything up front. The passwordless
+        # flow creates the account halfway: clinic, images and consent come after
+        # (POST /users/me/onboarding).
+        onboarding_completed_at=None if profile.get("passwordless") else datetime.now(timezone.utc),
     )
     db.add(doctor)
     await db.flush()
@@ -278,10 +290,10 @@ async def login(body: LoginRequest, request: Request, response: Response, db: Db
 async def verify_login_code(
     body: LoginCodeVerifyRequest, request: Request, response: Response, db: DbSession
 ) -> TokenResponse:
-    """Second step of a 2FA sign-in: the emailed code for the challenge from /login.
+    """The emailed code for a challenge from /login (2FA) or /login/code (passwordless).
     Tokens - and the device's session - are created only here."""
     challenge = await two_factor.verify_challenge(db, body.challenge_id, body.code)
-    doctor = await db.get(Doctor, challenge.doctor_id)
+    doctor = await db.get(Doctor, challenge.doctor_id) if challenge.doctor_id is not None else None
     if doctor is None or not doctor.is_active:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password")
     return await _issue_tokens(
@@ -293,13 +305,37 @@ async def verify_login_code(
 @router.post("/login/resend", response_model=LoginChallengeOut, dependencies=[ip_limit("code-resend", 10, 10 * _MINUTE)])
 async def resend_login_code(body: LoginCodeResendRequest, db: DbSession) -> LoginChallengeOut:
     challenge = await two_factor.resend_code(db, body.challenge_id)
-    doctor = await db.get(Doctor, challenge.doctor_id)
+    doctor = await db.get(Doctor, challenge.doctor_id) if challenge.doctor_id is not None else None
+    return _challenge_out(body.challenge_id, doctor.email if doctor is not None else challenge.email or "")
+
+
+def _challenge_out(challenge_id: str, email: str) -> LoginChallengeOut:
     return LoginChallengeOut(
-        challenge_id=body.challenge_id,
-        email_hint=two_factor.mask_email(doctor.email),
+        challenge_id=challenge_id,
+        email_hint=two_factor.mask_email(email),
         expires_in=int(two_factor.CODE_TTL.total_seconds()),
         resend_after=int(two_factor.RESEND_COOLDOWN.total_seconds()),
     )
+
+
+@router.post(
+    "/login/code", response_model=LoginChallengeOut, status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[ip_limit("login", 30, 10 * _MINUTE)],
+)
+async def request_login_code(body: LoginCodeRequest, request: Request, db: DbSession) -> LoginChallengeOut:
+    """Passwordless sign-in, step 1: emails a 6-digit code; /login/verify exchanges it for
+    tokens. Works for every account, with or without a password.
+
+    An address with no account gets the same answer (a stand-in challenge no code opens), so
+    the form can't be used to find out who has one; its owner is emailed "sign up" instead."""
+    platform = _platform_for(request, body.client_platform, body.device_label)
+    doctor = await _doctor_by_email(db, body.email)
+    if doctor is None or not doctor.is_active:
+        challenge_id = await two_factor.start_decoy(db, body.email, body.device_label, platform)
+        return _challenge_out(challenge_id, body.email)
+    challenge_id, _ = await two_factor.start_challenge(db, doctor, body.device_label, platform)
+    prepare_week(doctor.id)  # get the week ready while the doctor opens their email
+    return _challenge_out(challenge_id, doctor.email)
 
 
 def _refresh_token_from(request: Request, body: RefreshRequest | LogoutRequest | None) -> str | None:
