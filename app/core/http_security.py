@@ -136,6 +136,12 @@ class RedactingFilter(logging.Filter):
     """Rewrites each record's final message (and exception text) with secrets masked."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn's access formatter unpacks (client, method, path, http version, status) from
+        # record.args, so those keep their shape: each part masked on its own (the path carries
+        # any query-string secrets).
+        if record.name == "uvicorn.access" and isinstance(record.args, tuple):
+            record.args = tuple(redact(a) if isinstance(a, str) else a for a in record.args)
+            return True
         try:
             message = record.getMessage()
         except Exception:

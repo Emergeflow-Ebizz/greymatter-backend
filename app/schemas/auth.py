@@ -21,7 +21,9 @@ Password = Annotated[str, Field(max_length=256)]
 
 class RegisterRequest(BaseModel):
     email: Email
-    password: NewPassword
+    password: NewPassword | None = None
+    """Optional: without one the account signs in with emailed codes (POST /auth/login/code),
+    and can set a password later through "Forgot password"."""
     name: Text255
     specialization: Text255 | None = None
     sub_speciality: Text255 | None = None
@@ -43,6 +45,14 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: Email
     password: Password
+    device_label: Text255 | None = None
+    client_platform: Literal["web", "ios", "android"] | None = None
+
+
+class LoginCodeRequest(BaseModel):
+    """Passwordless sign-in: email a 6-digit code to this address."""
+
+    email: Email
     device_label: Text255 | None = None
     client_platform: Literal["web", "ios", "android"] | None = None
 

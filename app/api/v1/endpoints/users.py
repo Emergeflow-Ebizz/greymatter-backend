@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, File, UploadFile
 from sqlalchemy import select
@@ -10,7 +11,7 @@ from app.core.security import verify_password
 from app.services.email_templates import two_factor_off_email
 from app.services.providers.email.registry import get_email_provider
 from app.models.doctor import DoctorSession
-from app.schemas.doctor import DoctorProfile, DoctorProfileUpdate, SecuritySettingsUpdate, SessionOut
+from app.schemas.doctor import DoctorProfile, DoctorProfileUpdate, OnboardingComplete, SecuritySettingsUpdate, SessionOut
 from app.services.image_uploads import delete_stored_image, store_uploaded_image
 
 router = APIRouter(prefix="/users/me", tags=["profile"])
@@ -35,6 +36,20 @@ async def get_profile(doctor: CurrentDoctor) -> DoctorProfile:
 async def update_profile(body: DoctorProfileUpdate, doctor: CurrentDoctor, db: DbSession) -> DoctorProfile:
     for field, value in body.model_dump(exclude_unset=True).items():
         setattr(doctor, field, value)
+    await db.commit()
+    await db.refresh(doctor)
+    return DoctorProfile.model_validate(doctor)
+
+
+@router.post("/onboarding", response_model=DoctorProfile)
+async def complete_onboarding(body: OnboardingComplete, doctor: CurrentDoctor, db: DbSession) -> DoctorProfile:
+    """The sign-up flow's last step ("Let me in"): records the privacy consent and marks the
+    sign-up finished. Calling it again changes nothing."""
+    now = datetime.now(timezone.utc)
+    if doctor.privacy_consent_at is None:
+        doctor.privacy_consent_at = now
+    if doctor.onboarding_completed_at is None:
+        doctor.onboarding_completed_at = now
     await db.commit()
     await db.refresh(doctor)
     return DoctorProfile.model_validate(doctor)

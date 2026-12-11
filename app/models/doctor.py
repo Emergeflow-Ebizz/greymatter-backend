@@ -38,6 +38,12 @@ class Doctor(TimestampMixin, Base):
 
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
 
+    onboarding_completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """Set when the sign-up flow's last step is done. A new passwordless account is created
+    halfway through (once the email code verifies); the web app sends it back to finish."""
+    privacy_consent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """When the doctor agreed to the privacy policy on the sign-up flow's last step."""
+
     settings: Mapped["DoctorSettings"] = relationship(back_populates="doctor", uselist=False, cascade="all, delete-orphan")
     notification_settings: Mapped["NotificationSettings"] = relationship(
         back_populates="doctor", uselist=False, cascade="all, delete-orphan"
@@ -78,7 +84,11 @@ class LoginChallenge(Base):
     __tablename__ = "login_challenges"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    doctor_id: Mapped[int] = mapped_column(ForeignKey("doctors.id", ondelete="CASCADE"), index=True)
+    doctor_id: Mapped[int | None] = mapped_column(ForeignKey("doctors.id", ondelete="CASCADE"), index=True)
+    """Empty for an email-code sign-in to an address with no account: a stand-in challenge
+    that behaves like a real one but that no code opens (see two_factor.start_decoy)."""
+    email: Mapped[str | None] = mapped_column(String(255))
+    """Only on a stand-in challenge: the address it was asked for, for the resend hint."""
     challenge_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     code_hash: Mapped[str] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
