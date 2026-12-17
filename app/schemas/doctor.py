@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, EmailStr, Field, model_validator
 
@@ -105,6 +105,9 @@ class DoctorProfile(BaseModel):
     """Plans and billing are off for beta testing (every feature open, no limits)."""
     passcode_lock_enabled: bool
     two_factor_enabled: bool
+    onboarding_completed_at: datetime | None = None
+    """Empty while a new account still has the sign-up flow's last steps to do."""
+    privacy_consent_at: datetime | None = None
 
     @model_validator(mode="after")
     def _resolve_image_urls(self) -> "DoctorProfile":
@@ -127,6 +130,11 @@ class DoctorProfileUpdate(BaseModel):
     patient_mix: Text255 | None = None
     reception_phone: ReceptionPhone = None
     reception_email: ReceptionEmail = None
+
+
+class OnboardingComplete(BaseModel):
+    privacy_consent: Literal[True]
+    """The privacy policy box on the last step: it must be ticked to finish."""
 
 
 class SecuritySettingsUpdate(BaseModel):

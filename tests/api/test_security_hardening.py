@@ -672,6 +672,22 @@ def test_secrets_are_masked_in_logs():
         assert secret not in line
 
 
+def test_access_log_lines_still_print_with_secrets_masked():
+    import logging
+
+    from uvicorn.logging import AccessFormatter
+
+    from app.core.http_security import RedactingFilter
+
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:5000", "GET", "/api/v1/x?token=abc123&q=1", "1.1", 200), None,
+    )
+    assert RedactingFilter().filter(record)
+    line = AccessFormatter("%(message)s", use_colors=False).format(record)
+    assert line == '127.0.0.1:5000 - "GET /api/v1/x?token=[redacted]&q=1 HTTP/1.1" 200'
+
+
 def test_replicate_urls_are_allowlisted():
     from app.services.providers.image_generation.replicate_provider import _is_replicate_api, _is_replicate_delivery
 

@@ -167,8 +167,9 @@ def verification_email(name: str, code: str, minutes: int) -> Email:
     )
 
 
-def sign_in_email(name: str, code: str, minutes: int, device: str | None = None) -> Email:
-    """Two-factor sign-in: the code for a new sign-in, and where it was asked for."""
+def sign_in_email(name: str, code: str, minutes: int, device: str | None = None, passwordless: bool = False) -> Email:
+    """A sign-in code: the second step of a two-factor sign-in, or (passwordless) the whole
+    sign-in by email code. Says where it was asked for."""
     return _code_email(
         subject=f"Your {PRODUCT_NAME} sign-in code: {code}",
         preheader=f"Use {code} to finish signing in to {PRODUCT_NAME}.",
@@ -179,11 +180,15 @@ def sign_in_email(name: str, code: str, minutes: int, device: str | None = None)
         code=code,
         minutes=minutes,
         details=[("Device", device)] if device else [],
-        safety="Didn't try to sign in? Don't share this code, and change your password from Settings.",
+        safety=(
+            "Didn't try to sign in? Don't share this code. Nobody can sign in without it."
+            if passwordless else "Didn't try to sign in? Don't share this code, and change your password from Settings."
+        ),
         text_lines=[
             f"Your {PRODUCT_NAME} sign-in code is {code}.",
             *([f"Requested from: {device}."] if device else []),
-            f"It expires in {minutes} minutes. If you didn't try to sign in, change your password.",
+            f"It expires in {minutes} minutes. "
+            + ("If you didn't try to sign in, don't share it." if passwordless else "If you didn't try to sign in, change your password."),
         ],
     )
 
@@ -263,6 +268,27 @@ def account_exists_email(name: str, sign_in_url: str, reset_url: str) -> Email:
             f"Someone tried to create a {PRODUCT_NAME} account with this email, which already has one.",
             f"Sign in: {sign_in_url}",
             f"Reset your password: {reset_url}",
+            "If this wasn't you, you can ignore this email.",
+        ],
+    )
+
+
+def no_account_email(sign_up_url: str) -> Email:
+    """A sign-in code was asked for an address with no account. The sign-in form answers the
+    same either way, so only the address's owner learns there is no account."""
+    return _email(
+        subject=f"No {PRODUCT_NAME} account uses this email",
+        preheader=f"Someone asked for a {PRODUCT_NAME} sign-in code for this email.",
+        eyebrow="No account found",
+        heading=f"There's no {PRODUCT_NAME} account for this email",
+        name="there",
+        intro="Someone, hopefully you, asked for a sign-in code with this email, but no account uses it. Sign up in a minute, or sign in with the email you registered with.",
+        body=_button(sign_up_url, "Sign up"),
+        safety="Signed up with a different email? Use that one to sign in.",
+        footer="If this wasn't you, you can ignore this email.",
+        text_lines=[
+            f"Someone asked for a {PRODUCT_NAME} sign-in code with this email, but no account uses it.",
+            f"Sign up: {sign_up_url}",
             "If this wasn't you, you can ignore this email.",
         ],
     )
