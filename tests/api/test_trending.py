@@ -72,7 +72,7 @@ async def test_a_doctor_keeps_their_trends_for_the_week(client: AsyncClient, new
     assert len(news.calls) == 1  # one news fetch a week, not one per look
     trend = first[0]
     # The real article behind it, shown as the publisher and the date.
-    assert trend["genre"] == trend["source_name"] == "DoCore Mock Wire"
+    assert trend["genre"] == trend["source_name"] == "Grey Matter Mock Wire"
     assert trend["growth"] == "Sep 20" and trend["published_at"] == "2026-09-20T08:00:00Z"
     assert trend["description"]
 

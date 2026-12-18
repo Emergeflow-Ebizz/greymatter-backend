@@ -21,7 +21,7 @@ def _weak_secret(value: str | None) -> bool:
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    app_name: str = "DoCore API"
+    app_name: str = "Grey Matter API"
     api_v1_prefix: str = "/api/v1"
     environment: str = "development"
 
@@ -121,7 +121,7 @@ class Settings(BaseSettings):
     smtp_password: str | None = None
     smtp_use_tls: bool = True
     email_from: str | None = None
-    """e.g. "DoCore <no-reply@yourdomain.com>"."""
+    """e.g. "Grey Matter <no-reply@yourdomain.com>"."""
 
     otp_secret_key: str | None = None
     """HMAC key for hashing sign-in codes at rest. Falls back to JWT_SECRET_KEY when unset;

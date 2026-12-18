@@ -83,7 +83,7 @@ async def get_client_platform(
 
 def web_only_message(feature: str) -> str:
     return (
-        f"{feature} is available on the web only. Please sign in to DoCore on the web at "
+        f"{feature} is available on the web only. Please sign in to Grey Matter on the web at "
         f"{settings.web_app_url} to use it."
     )
 

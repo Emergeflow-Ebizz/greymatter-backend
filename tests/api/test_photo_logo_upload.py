@@ -1,6 +1,6 @@
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.doctor import Doctor
@@ -110,14 +110,18 @@ async def test_upload_requires_authentication(client: AsyncClient, fake_storage:
 async def test_legacy_full_url_passes_through_unchanged(
     client: AsyncClient, db_session: AsyncSession, fake_storage: FakeStorageProvider
 ):
-    """A doctor row written before keys were stored (or a value PATCHed in directly as a
-    full external URL) must still display correctly - the resolver must not try to treat
-    an http(s) URL as a storage key."""
+    """A doctor row written before keys were stored must still display correctly: the
+    resolver must not treat an http(s) URL as a storage key. The profile PATCH itself can't
+    set the photo (only the upload route can), so the old row is written directly."""
     body = await register_doctor(client, email="photo6@example.com")
     headers = auth_headers(body["access_token"])
 
     legacy_url = "https://example.com/already-a-real-url.png"
-    patch_response = await client.patch("/api/v1/users/me", json={"photo_url": legacy_url}, headers=headers)
-    assert patch_response.status_code == 200
-    assert patch_response.json()["photo_url"] == legacy_url
+    ignored = await client.patch("/api/v1/users/me", json={"photo_url": legacy_url}, headers=headers)
+    assert ignored.status_code == 200 and ignored.json()["photo_url"] is None
+
+    await db_session.execute(update(Doctor).where(Doctor.id == body["doctor"]["id"]).values(photo_url=legacy_url))
+    await db_session.commit()
+    me = await client.get("/api/v1/users/me", headers=headers)
+    assert me.json()["photo_url"] == legacy_url
     assert fake_storage.deleted == []  # never mistaken for one of our own keys

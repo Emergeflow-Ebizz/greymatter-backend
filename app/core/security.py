@@ -65,7 +65,7 @@ _MAX_PASSWORD_BYTES = 72  # bcrypt ignores anything past 72 bytes, so longer isn
 _COMMON_PASSWORDS = {
     "password1", "password12", "password123", "passw0rd", "12345678a", "123456789a", "qwerty123",
     "qwerty1234", "abc12345", "abcd1234", "welcome1", "welcome123", "iloveyou1", "admin123", "letmein1",
-    "doctor123", "docore123", "changeme1", "test1234", "1q2w3e4r",
+    "doctor123", "docore123", "greymatter123", "changeme1", "test1234", "1q2w3e4r",
 }
 
 

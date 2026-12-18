@@ -37,22 +37,27 @@ async def test_register_persists_doctor_and_default_settings_rows(client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_register_duplicate_email_rejected(client: AsyncClient):
+async def test_register_duplicate_email_rejected(client: AsyncClient, db_session: AsyncSession):
+    """Sign-up answers the same for a taken address (so it can't be used to find out who has
+    an account); only the address's owner is emailed that the account already exists, and
+    no second account is made."""
     await register_doctor(client, email="dupe@example.com")
-    response = await client.post(
-        "/api/v1/auth/register",
-        json={"email": "dupe@example.com", "password": "x", "name": "Dr Two"},
-    )
-    assert response.status_code == 409
+    outbox = Outbox()
+    await start_registration(client, outbox, email="dupe@example.com", password="Testpass123!", name="Dr Two")
+    assert outbox.sent and "already" in outbox.sent[-1]["text"].lower()
+    doctors = (await db_session.execute(select(Doctor).where(Doctor.email == "dupe@example.com"))).scalars().all()
+    assert len(doctors) == 1
 
 
 @pytest.mark.asyncio
 async def test_login_rejects_wrong_password(client: AsyncClient):
-    await register_doctor(client, email="login@example.com", password="correct-pw")
+    await register_doctor(client, email="login@example.com", password="Correct-pw1")
     response = await client.post(
-        "/api/v1/auth/login", json={"email": "login@example.com", "password": "wrong-pw"}
+        "/api/v1/auth/login", json={"email": "login@example.com", "password": "Wrong-pw1"}
     )
     assert response.status_code == 401
+    right = await client.post("/api/v1/auth/login", json={"email": "login@example.com", "password": "Correct-pw1"})
+    assert right.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -225,11 +230,13 @@ async def test_logout_revokes_only_the_callers_session(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_logout_with_legacy_access_token_uses_refresh_token(client: AsyncClient):
     body = await register_doctor(client, email="legacylogout@example.com")
-    legacy_access = create_access_token(str(body["doctor"]["id"]))  # no "sid", as issued before this change
-    assert (await client.get("/api/v1/users/me", headers=auth_headers(legacy_access))).status_code == 200
+    # An access token with no "sid" (issued before sessions existed) is no longer accepted...
+    legacy_access = create_access_token(str(body["doctor"]["id"]))
+    assert (await client.get("/api/v1/users/me", headers=auth_headers(legacy_access))).status_code == 401
 
+    # ...but signing out with the refresh token still ends the session.
     response = await client.post(
-        "/api/v1/auth/logout", json={"refresh_token": body["refresh_token"]}, headers=auth_headers(legacy_access)
+        "/api/v1/auth/logout", json={"refresh_token": body["refresh_token"]}, headers=auth_headers(body["access_token"])
     )
     assert response.status_code == 204
     refresh = await client.post("/api/v1/auth/refresh", json={"refresh_token": body["refresh_token"]})

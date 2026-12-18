@@ -17,7 +17,7 @@ _MAX_AGE_DAYS = 60
 _MAX_EXCLUDED_IN_PROMPT = 60
 
 _SYSTEM_PROMPT = """\
-You find what is trending in health right now for DoCore, a tool that helps doctors in India \
+You find what is trending in health right now for Grey Matter, a tool that helps doctors in India \
 turn current health topics into calm, accurate patient-education posts. A doctor picks from \
 what you find, so every article must be real and about something people are actually \
 talking about, searching for or living through this week.

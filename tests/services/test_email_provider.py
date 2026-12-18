@@ -23,14 +23,14 @@ async def test_smtp_provider_uses_tls_and_logs_in(port: int, ssl_class: str, sta
     server = MagicMock()
     server.__enter__.return_value = server
     with patch(f"app.services.providers.email.smtp_provider.smtplib.{ssl_class}", return_value=server) as connect:
-        provider = SmtpEmailProvider("smtp.test", port, "user", "pass", "DoCore <no-reply@test>")
+        provider = SmtpEmailProvider("smtp.test", port, "user", "pass", "Grey Matter <no-reply@test>")
         await provider.send("doc@example.com", "Subject", "Body")
 
     assert connect.call_args.args[:2] == ("smtp.test", port)
     assert server.starttls.called is starttls
     server.login.assert_called_once_with("user", "pass")
     message = server.send_message.call_args.args[0]
-    assert message["To"] == "doc@example.com" and message["From"] == "DoCore <no-reply@test>"
+    assert message["To"] == "doc@example.com" and message["From"] == "Grey Matter <no-reply@test>"
     assert message.get_content().strip() == "Body"
 
 
@@ -43,7 +43,7 @@ async def test_smtp_sends_the_html_with_its_logo_inside_and_a_plain_fallback():
     server = MagicMock()
     server.__enter__.return_value = server
     with patch("app.services.providers.email.smtp_provider.smtplib.SMTP", return_value=server):
-        provider = SmtpEmailProvider("smtp.test", 587, "user", "pass", "DoCore <no-reply@test>")
+        provider = SmtpEmailProvider("smtp.test", 587, "user", "pass", "Grey Matter <no-reply@test>")
         await provider.send("doc@example.com", email.subject, email.text, html=email.html, images=email.images)
 
     message = server.send_message.call_args.args[0]
@@ -52,8 +52,8 @@ async def test_smtp_sends_the_html_with_its_logo_inside_and_a_plain_fallback():
     assert plain.get_content_type() == "text/plain" and "305716" in plain.get_content()
     assert related.get_content_type() == "multipart/related"
     html, logo = related.get_payload()
-    assert html.get_content_type() == "text/html" and 'src="cid:docore-mark"' in html.get_content()
-    assert logo.get_content_type() == "image/png" and logo["Content-ID"] == "<docore-mark>"
+    assert html.get_content_type() == "text/html" and 'src="cid:greymatter-mark"' in html.get_content()
+    assert logo.get_content_type() == "image/png" and logo["Content-ID"] == "<greymatter-mark>"
     assert logo.get_payload(decode=True)[:4] == bytes([0x89]) + b"PNG"
 
 

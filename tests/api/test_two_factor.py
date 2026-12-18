@@ -259,8 +259,41 @@ async def test_unknown_challenge_is_rejected(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_turning_2fa_off_restores_plain_login(client: AsyncClient, email: FakeEmail):
     body = await _doctor_with_2fa(client, "toggle@example.com")
-    await client.patch(
-        "/api/v1/users/me/security", json={"two_factor_enabled": False}, headers=auth_headers(body["access_token"])
-    )
+    headers = auth_headers(body["access_token"])
+    # Turning it off needs the password, so a stolen session alone can't remove it.
+    refused = await client.patch("/api/v1/users/me/security", json={"two_factor_enabled": False}, headers=headers)
+    assert refused.status_code >= 400
+    with patch("app.api.v1.endpoints.users.get_email_provider", return_value=FakeEmail()):
+        turned_off = await client.patch(
+            "/api/v1/users/me/security", json={"two_factor_enabled": False, "current_password": _PASSWORD}, headers=headers
+        )
+    assert turned_off.status_code == 200, turned_off.text
     response = await _login(client, "toggle@example.com")
     assert response.status_code == 200 and "access_token" in response.json()
+
+
+@pytest.mark.asyncio
+async def test_an_emailed_code_alone_cannot_open_a_2fa_account(client: AsyncClient, email: FakeEmail):
+    """Two-step sign-in means password and code. The email-code sign-in (no password) gets
+    the usual answer, but no code is sent; the owner is told to use their password."""
+    await _doctor_with_2fa(client, "both@example.com")
+    sent_before = len(email.sent)
+    asked = await client.post("/api/v1/auth/login/code", json={"email": "both@example.com", "device_label": "Web browser"})
+    assert asked.status_code == 202, asked.text
+    assert len(email.sent) == sent_before + 1
+    message = email.sent[-1]
+    assert message["to"] == "both@example.com"
+    assert "password" in message["text"].lower()
+    assert not re.search(r"\b\d{6}\b", message["text"])  # no code to type in
+
+    # Whatever code is tried, the challenge never opens.
+    for guess in ("000000", "123456"):
+        tried = await client.post(
+            "/api/v1/auth/login/verify", json={"challenge_id": asked.json()["challenge_id"], "code": guess}
+        )
+        assert tried.status_code in (400, 401, 429) and "access_token" not in tried.text
+
+    # Password then code still works.
+    challenge_id = await _challenge(client, "both@example.com")
+    signed_in = await client.post("/api/v1/auth/login/verify", json={"challenge_id": challenge_id, "code": email.last_code})
+    assert signed_in.status_code == 200 and signed_in.json()["access_token"]

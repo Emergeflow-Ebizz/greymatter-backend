@@ -1,8 +1,8 @@
-"""DoCore's transactional emails: one branded layout for every code we send.
+"""Grey Matter's transactional emails: one branded layout for every code we send.
 
 Each email has a plain-text part (for clients that don't show HTML, and for previews) and
 an HTML part laid out with tables and inline styles, so it looks the same in Gmail, Outlook
-and Apple Mail. The DoCore mark travels inside the email (an inline image referenced by
+and Apple Mail. The Grey Matter mark travels inside the email (an inline image referenced by
 Content-ID), so it shows without the reader's client fetching anything from our server.
 
 Styling follows the EmergeFlow design system: Sora headings and Manrope body text (with
@@ -13,14 +13,14 @@ from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
 
-PRODUCT_NAME = "DoCore"
+PRODUCT_NAME = "Grey Matter"
 TAGLINE = "Patient-education content for doctors"
 
-LOGO_CID = "docore-mark"
-_LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "docore-mark.png"
+LOGO_CID = "greymatter-mark"
+_LOGO_PATH = Path(__file__).resolve().parent.parent / "assets" / "greymatter-mark.png"
 
 # EmergeFlow tokens (Neutral-900, Neutral-600, Neutral-25 and the cool line colour); the
-# accent is DoCore's own blue, the colour of its mark.
+# accent is the product blue used across the web app.
 _INK = "#111928"
 _SLATE = "#44546A"
 _MUTED = "#667085"
@@ -102,8 +102,8 @@ def _email(
     greeting = f"Hi {who}," if who else "Hi,"
     logo = _logo()
     mark = (
-        f'<img src="cid:{LOGO_CID}" width="40" height="36" alt="" '
-        'style="display:block;width:40px;height:36px;border:0;outline:none;" />'
+        f'<img src="cid:{LOGO_CID}" width="49" height="36" alt="" '
+        'style="display:block;width:49px;height:36px;border:0;outline:none;" />'
         if logo else ""
     )
     html = f"""<!doctype html>
@@ -289,6 +289,29 @@ def no_account_email(sign_up_url: str) -> Email:
         text_lines=[
             f"Someone asked for a {PRODUCT_NAME} sign-in code with this email, but no account uses it.",
             f"Sign up: {sign_up_url}",
+            "If this wasn't you, you can ignore this email.",
+        ],
+    )
+
+
+def password_sign_in_email(name: str, sign_in_url: str) -> Email:
+    """A sign-in code was asked for an account with two-step sign-in on. An emailed code
+    alone would skip the password, so no code is sent; the sign-in form answers the same
+    either way, so only the address's owner learns why."""
+    return _email(
+        subject=f"Sign in to {PRODUCT_NAME} with your password",
+        preheader=f"Someone asked for a {PRODUCT_NAME} sign-in code for this email.",
+        eyebrow="Two-step sign-in is on",
+        heading="Sign in with your password",
+        name=name,
+        intro="Someone, hopefully you, asked for an email sign-in code. Your account has two-step sign-in turned on, so it needs your password first. Sign in with your password and we'll then email you a code.",
+        body=_button(sign_in_url, "Sign in"),
+        safety="Never share your password or sign-in codes with anyone.",
+        footer="If this wasn't you, you can ignore this email. Your account hasn't changed.",
+        text_lines=[
+            f"Someone asked for a {PRODUCT_NAME} sign-in code with this email.",
+            "Your account has two-step sign-in on, so it needs your password first, then a code.",
+            f"Sign in: {sign_in_url}",
             "If this wasn't you, you can ignore this email.",
         ],
     )

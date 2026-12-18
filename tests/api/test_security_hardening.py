@@ -569,8 +569,8 @@ async def test_approval_emails_to_other_addresses_are_capped(client: AsyncClient
     project = (await client.post(f"{API}/projects/{created.json()['id']}/strategy/approve", headers=headers)).json()
     outbox = Outbox()
     with patch("app.api.v1.endpoints.approvals.get_email_provider", return_value=outbox):
-        first = await client.post(f"{API}/approvals", json={"project_ids": [project["id"]], "email": "a@other.test"}, headers=headers)
-        second = await client.post(f"{API}/approvals", json={"project_ids": [project["id"]], "email": "b@other.test"}, headers=headers)
+        first = await client.post(f"{API}/approvals", json={"project_ids": [project["id"]], "email": "a@other-clinic.in"}, headers=headers)
+        second = await client.post(f"{API}/approvals", json={"project_ids": [project["id"]], "email": "b@other-clinic.in"}, headers=headers)
         own = await client.post(f"{API}/approvals", json={"project_ids": [project["id"]]}, headers=headers)
     assert first.status_code == 201 and second.status_code == 429 and own.status_code == 201
 

@@ -117,15 +117,22 @@ async def _issue_tokens(
     *,
     request: Request,
     response: Response,
+    keep_refresh: bool = False,
 ) -> TokenResponse:
     """Issues a fresh access/refresh pair. On login/register, `session` is None and a new
     DoctorSession row is created (one per device). On refresh, the caller passes the
     existing session so it gets its jti rotated and `last_seen_at` bumped in place,
     instead of a brand-new "Unknown device" row piling up on every silent refresh.
+    `keep_refresh` hands back the session's current refresh token without rotating it (a
+    replaced token used again inside the grace window), so that replaced token stays the
+    one the session remembers and reusing it later still ends the session.
     The web app gets its refresh token as an HttpOnly cookie, not in the body."""
     jti = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
-    if session is None:
+    if session is not None and keep_refresh:
+        jti = session.refresh_token_jti
+        session.last_seen_at = now
+    elif session is None:
         session = DoctorSession(
             doctor_id=doctor.id,
             refresh_token_jti=jti,
@@ -324,15 +331,20 @@ def _challenge_out(challenge_id: str, email: str) -> LoginChallengeOut:
 )
 async def request_login_code(body: LoginCodeRequest, request: Request, db: DbSession) -> LoginChallengeOut:
     """Passwordless sign-in, step 1: emails a 6-digit code; /login/verify exchanges it for
-    tokens. Works for every account, with or without a password.
+    tokens. Works for every account without two-step sign-in, with or without a password.
 
     An address with no account gets the same answer (a stand-in challenge no code opens), so
-    the form can't be used to find out who has one; its owner is emailed "sign up" instead."""
+    the form can't be used to find out who has one; its owner is emailed "sign up" instead.
+    So does an account with two-step sign-in on: a code alone would skip its password, so
+    its owner is emailed "sign in with your password" instead."""
     platform = _platform_for(request, body.client_platform, body.device_label)
     doctor = await _doctor_by_email(db, body.email)
     if doctor is None or not doctor.is_active:
         challenge_id = await two_factor.start_decoy(db, body.email, body.device_label, platform)
         return _challenge_out(challenge_id, body.email)
+    if doctor.two_factor_enabled:
+        challenge_id = await two_factor.start_decoy(db, doctor.email, body.device_label, platform, doctor=doctor)
+        return _challenge_out(challenge_id, doctor.email)
     challenge_id, _ = await two_factor.start_challenge(db, doctor, body.device_label, platform)
     prepare_week(doctor.id)  # get the week ready while the doctor opens their email
     return _challenge_out(challenge_id, doctor.email)
@@ -373,6 +385,7 @@ async def refresh(request: Request, response: Response, db: DbSession, body: Ref
             .with_for_update()
         )
     ).scalar_one_or_none()
+    replaced_token = session is None
     if session is None:
         # Not the current token: maybe the one this session just replaced.
         session = (
@@ -399,7 +412,7 @@ async def refresh(request: Request, response: Response, db: DbSession, body: Ref
 
     return await _issue_tokens(
         db, doctor, device_label=None, session=session, client_platform=_platform_for(request),
-        request=request, response=response,
+        request=request, response=response, keep_refresh=replaced_token,
     )
 
 

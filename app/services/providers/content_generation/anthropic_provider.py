@@ -53,7 +53,7 @@ class AnthropicGenerationError(RuntimeError):
     plain text) - surfaced as one error type so callers don't parse API responses."""
 
 _SYSTEM_PROMPT = """\
-You are the content-generation engine behind DoCore, a tool that helps doctors turn \
+You are the content-generation engine behind Grey Matter, a tool that helps doctors turn \
 real health topics into patient-education marketing material - carousels, single posts, \
 reels, video scripts, and captions - for Instagram and Facebook.
 
@@ -189,7 +189,7 @@ literally a procedure.
 (age group, what they are doing), the key objects, time of day, lighting, camera angle and \
 lens. "A healthy lifestyle" is not a subject; "a woman in her fifties climbing stairs with \
 shopping bags, early-morning light, side view" is.
-- DoCore's readers are patients of doctors in India: show people, homes, food and \
+- Grey Matter's readers are patients of doctors in India: show people, homes, food and \
 streets that look like their own lives, unless the topic points elsewhere.
 - Pick the style that explains best: photorealistic editorial photography (natural light, \
 shallow depth of field) for everyday life and habits; a clean, softly lit 3D medical \

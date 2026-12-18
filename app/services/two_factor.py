@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.models.doctor import Doctor, LoginChallenge
-from app.services.email_templates import no_account_email, sign_in_email
+from app.services.email_templates import no_account_email, password_sign_in_email, sign_in_email
 from app.services.providers.email.registry import get_email_provider
 
 CODE_TTL = timedelta(minutes=5)
@@ -130,11 +130,15 @@ async def start_challenge(
     return challenge_id, challenge
 
 
-async def start_decoy(db: AsyncSession, email: str, device_label: str | None, client_platform: str) -> str:
-    """An email-code sign-in for an address with no account. Stored and handled like a real
-    challenge (the same answers, attempt counting, resend rules and lock), but its code is
-    never sent, so no code opens it. The address gets a short "no account here, sign up"
-    email instead, so its owner isn't left waiting. Returns the challenge id."""
+async def start_decoy(
+    db: AsyncSession, email: str, device_label: str | None, client_platform: str, doctor: Doctor | None = None
+) -> str:
+    """An email-code sign-in that must not open: for an address with no account, or (with
+    `doctor`) for an account with two-step sign-in on, where a code alone would skip the
+    password. Stored and handled like a real challenge (the same answers, attempt counting,
+    resend rules and lock), but its code is never sent, so no code opens it. The address gets
+    a short email instead ("sign up", or "sign in with your password"), so its owner isn't
+    left waiting. Returns the challenge id."""
     since = _now() - CHALLENGE_WINDOW
     recent = await db.scalar(
         select(func.count()).select_from(LoginChallenge).where(
@@ -164,7 +168,11 @@ async def start_decoy(db: AsyncSession, email: str, device_label: str | None, cl
     ))
     await db.commit()
     try:
-        message = no_account_email(f"{settings.web_app_url.rstrip('/')}/register")
+        base = settings.web_app_url.rstrip('/')
+        message = (
+            password_sign_in_email(doctor.name, f"{base}/login") if doctor is not None
+            else no_account_email(f"{base}/register")
+        )
         await get_email_provider().send(
             to=email, subject=message.subject, text=message.text, html=message.html, images=message.images,
         )

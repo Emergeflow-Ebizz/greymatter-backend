@@ -80,8 +80,11 @@ async def test_the_doctor_approves_one_and_asks_for_changes_on_another(client: A
     assert review["doctor"]["name"] == "Dr Kavya Rao" and review["message"] == "Two posts for next week."
     assert [i["project"]["id"] for i in review["items"]] == [first, second]
     assert all(i["decision"] == "pending" and i["comment"] is None for i in review["items"])
-    assert review["items"][0]["workspace"]["content"]["English"]["slides"]
-    assert review["items"][0]["workspace"]["project"]["id"] == first
+    # The page draws slides from the project's assets with the studio's design; the public
+    # workspace carries only what drawing needs, never the editable content or the project.
+    workspace = review["items"][0]["workspace"]
+    assert workspace["design"] and "content" not in workspace and "project" not in workspace
+    assert review["items"][0]["project"]["assets"]
 
     before = await _credits(db_session, body["doctor"]["id"])
     decided = await client.post(f"/api/v1/approvals/review/{token}", json={"decisions": [

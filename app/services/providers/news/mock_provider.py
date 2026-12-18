@@ -33,7 +33,7 @@ class MockNewsProvider(NewsProvider):
                 articles.append(NewsArticle(
                     title=title if round_ == 0 else f"{title} (follow-up {round_})",
                     description=description,
-                    source="DoCore Mock Wire",
+                    source="Grey Matter Mock Wire",
                     url=url,
                     published_at="2026-09-20T08:00:00Z",
                 ))

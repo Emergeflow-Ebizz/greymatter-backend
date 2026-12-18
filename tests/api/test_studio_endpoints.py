@@ -96,7 +96,7 @@ async def test_studio_workspace_on_mobile_is_a_403_whose_detail_says_use_the_web
     assert response.status_code == 403
     body = response.json()
     # `detail` must stay a plain string - the mobile app shows it verbatim in its error alert.
-    assert isinstance(body["detail"], str) and "sign in to DoCore on the web" in body["detail"]
+    assert isinstance(body["detail"], str) and "sign in to Grey Matter on the web" in body["detail"]
     assert body["code"] == "web_only" and body["web_url"] == settings.web_app_url
 
 

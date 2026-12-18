@@ -123,7 +123,8 @@ async def test_reference_images_reach_the_content_model_on_strategy_approval(
     await seed_plan_definitions(db_session)
     headers, project_id = await _doctor_with_project(client, "ref4@example.com")
     await _upload(client, project_id, headers)
-    await _upload(client, project_id, headers, data=b"jpeg-bytes", content_type="image/jpeg")
+    jpeg = b"\xff\xd8\xff\xe0" + b"jpeg-bytes"  # uploads are checked by their bytes, so it starts like a real JPEG
+    await _upload(client, project_id, headers, data=jpeg, content_type="image/jpeg")
 
     recorder = RecordingContentProvider()
     with patch("app.api.v1.endpoints.projects.get_content_generation_provider", return_value=recorder):
@@ -132,7 +133,7 @@ async def test_reference_images_reach_the_content_model_on_strategy_approval(
     assert response.json()["status"] == "In Review"
 
     assert recorder.received is not None
-    assert [(i.media_type, i.data) for i in recorder.received] == [("image/png", PNG_BYTES), ("image/jpeg", b"jpeg-bytes")]
+    assert [(i.media_type, i.data) for i in recorder.received] == [("image/png", PNG_BYTES), ("image/jpeg", jpeg)]
 
 
 @pytest.mark.asyncio
